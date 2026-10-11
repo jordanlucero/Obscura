@@ -3,7 +3,7 @@
 	archiveVersion = 1;
 	classes = {
 	};
-	objectVersion = 77;
+	objectVersion = 110;
 	objects = {
 
 /* Begin PBXFileReference section */
@@ -21,10 +21,8 @@
 /* Begin PBXFrameworksBuildPhase section */
 		16E477E92F6E01DF0084F574 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
-			buildActionMask = 2147483647;
 			files = (
 			);
-			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXFrameworksBuildPhase section */
 
@@ -58,14 +56,10 @@
 			);
 			buildRules = (
 			);
-			dependencies = (
-			);
 			fileSystemSynchronizedGroups = (
 				16E477EE2F6E01DF0084F574 /* obscura */,
 			);
 			name = Obscura;
-			packageProductDependencies = (
-			);
 			productName = tether;
 			productReference = 16E477EC2F6E01DF0084F574 /* Obscura.app */;
 			productType = "com.apple.product-type.application";
@@ -94,7 +88,7 @@
 			);
 			mainGroup = 16E477E32F6E01DF0084F574;
 			minimizedProjectReferenceProxies = 1;
-			preferredProjectObjectVersion = 77;
+			preferredProjectObjectVersion = 110;
 			productRefGroup = 16E477ED2F6E01DF0084F574 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
@@ -107,25 +101,21 @@
 /* Begin PBXResourcesBuildPhase section */
 		16E477EA2F6E01DF0084F574 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
-			buildActionMask = 2147483647;
 			files = (
 			);
-			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		16E477E82F6E01DF0084F574 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
-			buildActionMask = 2147483647;
 			files = (
 			);
-			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin XCBuildConfiguration section */
-		16E477F52F6E01E00084F574 /* Debug */ = {
+		16E477F52F6E01E00084F574 /* Debug configuration for PBXProject "Obscura" */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
@@ -189,7 +179,7 @@
 			};
 			name = Debug;
 		};
-		16E477F62F6E01E00084F574 /* Release */ = {
+		16E477F62F6E01E00084F574 /* Release configuration for PBXProject "Obscura" */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
@@ -245,13 +235,13 @@
 			};
 			name = Release;
 		};
-		16E477F82F6E01E00084F574 /* Debug */ = {
+		16E477F82F6E01E00084F574 /* Debug configuration for PBXNativeTarget "Obscura" */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = Obscura;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 19;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = 72TUR237NP;
 				ENABLE_APP_SANDBOX = YES;
@@ -296,19 +286,19 @@
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = "1,2,7";
 				XROS_DEPLOYMENT_TARGET = 26.0;
 			};
 			name = Debug;
 		};
-		16E477F92F6E01E00084F574 /* Release */ = {
+		16E477F92F6E01E00084F574 /* Release configuration for PBXNativeTarget "Obscura" */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = Obscura;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 19;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = 72TUR237NP;
 				ENABLE_APP_SANDBOX = YES;
@@ -353,7 +343,7 @@
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = "1,2,7";
 				XROS_DEPLOYMENT_TARGET = 26.0;
 			};
@@ -365,19 +355,17 @@
 		16E477E72F6E01DF0084F574 /* Build configuration list for PBXProject "Obscura" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
-				16E477F52F6E01E00084F574 /* Debug */,
-				16E477F62F6E01E00084F574 /* Release */,
+				16E477F52F6E01E00084F574 /* Debug configuration for PBXProject "Obscura" */,
+				16E477F62F6E01E00084F574 /* Release configuration for PBXProject "Obscura" */,
 			);
-			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
 		16E477F72F6E01E00084F574 /* Build configuration list for PBXNativeTarget "Obscura" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
-				16E477F82F6E01E00084F574 /* Debug */,
-				16E477F92F6E01E00084F574 /* Release */,
+				16E477F82F6E01E00084F574 /* Debug configuration for PBXNativeTarget "Obscura" */,
+				16E477F92F6E01E00084F574 /* Release configuration for PBXNativeTarget "Obscura" */,
 			);
-			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */

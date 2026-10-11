@@ -9,10 +9,18 @@ import SwiftUI
 
 @main
 struct obscuraApp: App {
+    @State private var cameraManager = CameraManager()
+
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            ContentView(cameraManager: cameraManager)
                 .preferredColorScheme(.dark)
         }
+        #if os(macOS)
+        Settings {
+            SettingsView(manager: cameraManager)
+                .preferredColorScheme(.dark)
+        }
+        #endif
     }
 }

@@ -1,6 +1,13 @@
 @preconcurrency import ImageCaptureCore
 import ImageIO
 import Foundation
+#if DEBUG
+#if canImport(UIKit)
+import UIKit
+#else
+import AppKit
+#endif
+#endif
 
 @Observable
 class CameraManager: NSObject {
@@ -14,6 +21,8 @@ class CameraManager: NSObject {
     var liveViewImage: CGImage?
     var isLiveViewActive: Bool = false
     var errorMessage: String?
+    /// True while the simulated "Debug" camera is standing in for real hardware (DEBUG builds only).
+    var isDebugCameraActive: Bool = false
 
     /// Available ISO values reported by the connected camera.
     var availableISOs: [ISOValue] = ISOValue.all
@@ -32,7 +41,7 @@ class CameraManager: NSObject {
     // MARK: - Browsing
 
     func startBrowsing() {
-        guard browser == nil else { return }
+        guard browser == nil, !isDebugCameraActive else { return }
         print("[Camera] Starting browser...")
         connectionState = .disconnected
         let b = ICDeviceBrowser()
@@ -57,6 +66,12 @@ class CameraManager: NSObject {
     // MARK: - Camera Actions
 
     func triggerShutter() {
+        #if DEBUG
+        if isDebugCameraActive {
+            print("[Debug Camera] Shutter triggered")
+            return
+        }
+        #endif
         guard let ptpService else { return }
         Task {
             do {
@@ -69,6 +84,12 @@ class CameraManager: NSObject {
 
     func setISO(_ iso: ISOValue) {
         currentISO = iso.name           // optimistic — camera confirmation follows
+        #if DEBUG
+        if isDebugCameraActive {
+            print("[Debug Camera] ISO set to \(iso.name) (0x\(String(iso.code, radix: 16)))")
+            return
+        }
+        #endif
         guard let ptpService else { return }
         Task {
             do {
@@ -83,6 +104,12 @@ class CameraManager: NSObject {
 
     func setShutterSpeed(_ speed: ShutterSpeedValue) {
         currentShutterSpeed = speed.name // optimistic — camera confirmation follows
+        #if DEBUG
+        if isDebugCameraActive {
+            print("[Debug Camera] Shutter speed set to \(speed.name) (0x\(String(speed.code, radix: 16)))")
+            return
+        }
+        #endif
         guard let ptpService else { return }
         Task {
             do {
@@ -98,6 +125,13 @@ class CameraManager: NSObject {
     // MARK: - Focus
 
     func driveLens(step: FocusStep) {
+        #if DEBUG
+        if isDebugCameraActive {
+            guard isLiveViewActive else { return }
+            print("[Debug Camera] Focus driven: \(step.label) (0x\(String(step.parameterValue, radix: 16)))")
+            return
+        }
+        #endif
         guard let ptpService, isLiveViewActive else { return }
         Task {
             do {
@@ -111,6 +145,15 @@ class CameraManager: NSObject {
     // MARK: - Live View
 
     func startLiveView() {
+        #if DEBUG
+        if isDebugCameraActive {
+            guard !isLiveViewActive else { return }
+            print("[Debug Camera] Live view started")
+            isLiveViewActive = true
+            liveViewImage = Self.debugPreviewFeedImage()
+            return
+        }
+        #endif
         guard let ptpService, !isLiveViewActive else { return }
         isLiveViewActive = true
 
@@ -140,6 +183,11 @@ class CameraManager: NSObject {
     }
 
     func stopLiveView() {
+        #if DEBUG
+        if isDebugCameraActive && isLiveViewActive {
+            print("[Debug Camera] Live view stopped")
+        }
+        #endif
         isLiveViewActive = false
         liveViewTask?.cancel()
         liveViewTask = nil
@@ -280,6 +328,53 @@ extension CameraManager {
         m.currentISO = "400"
         m.currentShutterSpeed = "1/125"
         return m
+    }
+}
+#endif
+
+// MARK: - Debug Camera
+
+#if DEBUG
+extension CameraManager {
+    /// Asset catalog image shown as the live view feed while the debug camera is active.
+    static let debugPreviewFeedImageName = "DebugPreviewFeed"
+
+    /// Swaps real hardware for a simulated camera named "Debug" whose live view is a static
+    /// asset catalog image. User-set changes are printed to the console instead of sent over PTP.
+    func setDebugCameraActive(_ active: Bool) {
+        guard active != isDebugCameraActive else { return }
+        if active {
+            stopBrowsing()
+            isDebugCameraActive = true
+            cameraName = "Debug"
+            currentISO = "400"
+            currentShutterSpeed = "1/125"
+            availableISOs = ISOValue.all
+            availableShutterSpeeds = ShutterSpeedValue.all
+            connectionState = .connected
+            print("[Debug Camera] Enabled")
+        } else {
+            stopLiveView()
+            isDebugCameraActive = false
+            connectionState = .disconnected
+            cameraName = ""
+            currentISO = "---"
+            currentShutterSpeed = "---"
+            print("[Debug Camera] Disabled")
+            startBrowsing()
+        }
+    }
+
+    private static func debugPreviewFeedImage() -> CGImage? {
+        #if canImport(UIKit)
+        let image = UIImage(named: debugPreviewFeedImageName)?.cgImage
+        #else
+        let image = NSImage(named: debugPreviewFeedImageName)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        #endif
+        if image == nil {
+            print("[Debug Camera] Missing \"\(debugPreviewFeedImageName)\" image in the asset catalog")
+        }
+        return image
     }
 }
 #endif

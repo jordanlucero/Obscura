@@ -2,56 +2,100 @@ import SwiftUI
 
 struct ContentView: View {
     @State private var cameraManager: CameraManager
-    @State private var controlsPosition: CGPoint?
-    @State private var dragOffset: CGSize = .zero
-
     @State private var onAirPulse = false
+    #if DEBUG
+    @AppStorage(DebugSettingsKey.cameraViewIgnoresSafeArea) private var cameraViewIgnoresSafeArea = false
+    #endif
     #if os(macOS)
     @State private var isHoveringLive = false
     #else
     @State private var showingStopOverlay = false
     #endif
 
+    /// Which region each layer takes when a fold divides the display in two. A horizontal fold puts the camera on the upright top region and the controls below it; a vertical fold puts the camera on the leading region and the controls on the trailing one.
+    private static let cameraVerticalEdge: VerticalEdge = .top
+    private static let cameraHorizontalEdge: HorizontalEdge = .leading
+    private static let controlsVerticalEdge: VerticalEdge = .bottom
+    private static let controlsHorizontalEdge: HorizontalEdge = .trailing
+
     init(cameraManager: CameraManager = CameraManager()) {
         _cameraManager = State(initialValue: cameraManager)
     }
 
     var body: some View {
-        GeometryReader { geometry in
-            ZStack {
-                liveViewLayer
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                #if !os(macOS)
-                if cameraManager.isLiveViewActive && cameraManager.liveViewImage != nil {
-                    stopOverlay
-                }
-                #endif
-
-                floatingControls
-                    .frame(maxWidth: geometry.size.width - 32)
-                    .position(effectivePosition(in: geometry))
-                    .gesture(panelDragGesture(in: geometry))
+        cameraAndControls
+            #if !os(macOS)
+            .onChange(of: cameraManager.isLiveViewActive) { _, active in
+                if !active { showingStopOverlay = false }
             }
+            #endif
+            .task {
+                cameraManager.startBrowsing()
+            }
+            .alert(
+                "Camera Error",
+                isPresented: .init(
+                    get: { cameraManager.errorMessage != nil },
+                    set: { if !$0 { cameraManager.errorMessage = nil } }
+                )
+            ) {
+                Button("OK") { cameraManager.errorMessage = nil }
+            } message: {
+                Text(cameraManager.errorMessage ?? "")
+            }
+    }
+
+    // MARK: - Arrangement
+
+    /// The floating controls layered over the camera.
+    ///
+    /// Layered on a flat display + on macOS and visionOS, or given its own region on either side of the fold.
+    @ViewBuilder
+    private var cameraAndControls: some View {
+        #if os(iOS)
+        if #available(iOS 27.1, *) {
+            // Both layers need an explicit edge. If only one has it, the other lands in the same region instead of taking the free one.
+            ArrangementView {
+                controlsLayer
+                    .overlayArrangementEdge(Self.controlsVerticalEdge)
+                    .overlayArrangementEdge(Self.controlsHorizontalEdge)
+            } secondary: {
+                cameraLayer
+                    .overlayArrangementEdge(Self.cameraVerticalEdge)
+                    .overlayArrangementEdge(Self.cameraHorizontalEdge)
+            }
+            .arrangementViewStyle(.overlay.axes([.horizontal, .vertical]))
+        } else {
+            cameraLayer.overlay { controlsLayer }
         }
-        #if !os(macOS)
-        .onChange(of: cameraManager.isLiveViewActive) { _, active in
-            if !active { showingStopOverlay = false }
-        }
+        #else
+        cameraLayer.overlay { controlsLayer }
         #endif
-        .task {
-            cameraManager.startBrowsing()
+    }
+
+    private var cameraLayer: some View {
+        ZStack {
+            liveViewLayer
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            #if !os(macOS)
+            if cameraManager.isLiveViewActive && cameraManager.liveViewImage != nil {
+                stopOverlay
+            }
+            #endif
         }
-        .alert(
-            "Camera Error",
-            isPresented: .init(
-                get: { cameraManager.errorMessage != nil },
-                set: { if !$0 { cameraManager.errorMessage = nil } }
-            )
+        #if DEBUG
+        .ignoresSafeArea(edges: cameraViewIgnoresSafeArea ? .all : [])
+        #endif
+    }
+
+    /// The panel takes the same side of a fold whether the arrangement view moves it there or it has to get out of the fold's way itself (see `FloatingPanel`).
+    private var controlsLayer: some View {
+        FloatingPanel(
+            verticalEdge: Self.controlsVerticalEdge,
+            horizontalEdge: Self.controlsHorizontalEdge
         ) {
-            Button("OK") { cameraManager.errorMessage = nil }
-        } message: {
-            Text(cameraManager.errorMessage ?? "")
+            floatingControls
         }
     }
 
@@ -144,6 +188,7 @@ struct ContentView: View {
             statusOrStopView
                 .padding(.vertical, 8)
         }
+        .contentShape(.capsule) // whole panel (not just its opaque bits) can be grabbed to drag
         .glassEffect()
     }
 
@@ -226,39 +271,6 @@ struct ContentView: View {
                 .font(.footnote.monospaced())
                 .foregroundStyle(.secondary)
         }
-    }
-
-    // MARK: - Drag Positioning
-
-    private func defaultPosition(in geometry: GeometryProxy) -> CGPoint {
-        CGPoint(x: geometry.size.width / 2, y: geometry.size.height - 120)
-    }
-
-    private func effectivePosition(in geometry: GeometryProxy) -> CGPoint {
-        let base = controlsPosition ?? defaultPosition(in: geometry)
-        return CGPoint(
-            x: base.x + dragOffset.width,
-            y: base.y + dragOffset.height
-        )
-    }
-
-    private func panelDragGesture(in geometry: GeometryProxy) -> some Gesture {
-        DragGesture(minimumDistance: 10)
-            .onChanged { value in
-                dragOffset = value.translation
-            }
-            .onEnded { value in
-                let base = controlsPosition ?? defaultPosition(in: geometry)
-                let padding: CGFloat = 60
-                let newPosition = CGPoint(
-                    x: min(max(base.x + value.translation.width, padding), geometry.size.width - padding),
-                    y: min(max(base.y + value.translation.height, padding), geometry.size.height - padding)
-                )
-                withAnimation(.spring(response: 0.3)) {
-                    controlsPosition = newPosition
-                    dragOffset = .zero
-                }
-            }
     }
 
     // MARK: - Status

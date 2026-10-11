@@ -3,7 +3,9 @@ import SwiftUI
 struct CameraControlsView: View {
     var manager: CameraManager
     @State private var isFocusPanelExpanded = false
+    #if !os(macOS)
     @State private var showingSettings = false
+    #endif
 
     var body: some View {
         VStack(spacing: 0) {
@@ -23,7 +25,11 @@ struct CameraControlsView: View {
 
     private var mainControlsRow: some View {
         HStack(spacing: 24) {
-            // More Menu
+            // More Menu (macOS uses the Settings window scene instead)
+            #if os(macOS)
+            Color.clear
+                .frame(width: 44, height: 44) // balances the focus toggle so the shutter stays centered
+            #else
             Menu {
                 Button {
                     showingSettings = true
@@ -37,8 +43,9 @@ struct CameraControlsView: View {
             }
             .buttonStyle(.plain)
             .sheet(isPresented: $showingSettings) {
-                SettingsView()
+                SettingsView(manager: manager)
             }
+            #endif
 
             // ISO Picker
             Menu {

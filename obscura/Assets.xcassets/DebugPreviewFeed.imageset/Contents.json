@@ -1,0 +1,12 @@
+{
+  "images" : [
+    {
+      "filename" : "obscura-debug.jpg",
+      "idiom" : "universal"
+    }
+  ],
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}

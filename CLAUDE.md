@@ -4,15 +4,17 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Build Commands
 
+Requires Xcode 27.1 or later (the iOS 27.1 SDK) — the foldable APIs don't exist in earlier SDKs and there is no compatibility path for older Xcodes. If `xcode-select -p` still points at an older Xcode, prefix the commands with `DEVELOPER_DIR="/Applications/Xcode 27.1.app/Contents/Developer"`.
+
 ```bash
 # Build for macOS
-xcodebuild -project tether.xcodeproj -scheme tether -destination 'platform=macOS' build
+xcodebuild -project Obscura.xcodeproj -scheme Obscura -destination 'platform=macOS' build
 
-# Build for iPad simulator
-xcodebuild -project tether.xcodeproj -scheme tether -destination 'platform=iOS Simulator,name=iPad Air 13-inch (M3)' build
+# Build for the iPhone Duo (foldable) simulator
+xcodebuild -project Obscura.xcodeproj -scheme Obscura -destination 'platform=iOS Simulator,name=iPhone Duo' build
 
 # Build for iOS device (arm64)
-xcodebuild -project tether.xcodeproj -scheme tether -destination 'generic/platform=iOS' build
+xcodebuild -project Obscura.xcodeproj -scheme Obscura -destination 'generic/platform=iOS' build
 ```
 
 No external dependencies — only Apple frameworks (ImageCaptureCore, ImageIO, SwiftUI, Foundation). No SPM packages.
@@ -25,9 +27,9 @@ Canon EOS cameras communicate over USB using PTP (Picture Transfer Protocol) wit
 
 ```
 SwiftUI Views
-  ContentView ─── GeometryReader + ZStack layout
-    │  ├── liveViewLayer (full-bleed: play button / pulsing camera / LiveViewDisplay + stop overlay)
-    │  └── floatingControls (draggable .glassEffect() panel: drag handle + CameraControlsView + status)
+  ContentView ─── controls layered over the camera (overlay ArrangementView on iOS 27.1+, plain .overlay elsewhere)
+    │  ├── cameraLayer → liveViewLayer (play button / pulsing camera / LiveViewDisplay + stop overlay)
+    │  └── controlsLayer → FloatingPanel { floatingControls } (draggable .glassEffect() panel: drag handle + CameraControlsView + status)
     │
     ├── LiveViewDisplay ─── shows CGImage or ContentUnavailableView (platform-aware USB text)
     └── CameraControlsView ─── ISO picker, shutter button, Tv picker (no own background)
@@ -47,7 +49,7 @@ SwiftUI Views
 
 ## UI / Interaction Design
 
-**Layout**: Full-bleed live view with a floating controls panel overlaid via `ZStack`. No top bar — status info lives inside the floating panel.
+**Layout**: Live view with a floating controls panel layered over it (`ContentView.cameraAndControls`). No top bar — status info lives inside the floating panel.
 
 **Live view states** (in `ContentView.liveViewLayer`):
 1. **No camera** → `LiveViewDisplay` shows `ContentUnavailableView` with platform-specific USB text (Mac/iPhone/iPad/Vision Pro, via `#if os()` + `UIDevice.current.userInterfaceIdiom`)
@@ -58,9 +60,26 @@ SwiftUI Views
 **Floating controls panel** (`ContentView.floatingControls`):
 - Wrapped in `.glassEffect()` (liquid glass). `CameraControlsView` has no background of its own.
 - Drag handle capsule at top as visual affordance
-- Draggable via `DragGesture(minimumDistance: 10)` — works with touch, trackpad, and mouse
-- Position stored as absolute `CGPoint?` (defaults to bottom-center via `GeometryReader`), clamped to 60pt from edges on release with spring animation
-- `minimumDistance: 10` prevents stealing taps from buttons/menus inside the panel
+- Hosted by the generic `FloatingPanel` container (`FloatingPanel.swift`), which owns dragging, snapping, and layout
+- Draggable from anywhere on the panel that isn't a control (`.contentShape(.capsule)`) via `DragGesture(minimumDistance: 10)` — `minimumDistance` prevents stealing taps from buttons/menus inside the panel
+- Placement is never an absolute point: it's `.docked(FloatingPanelDock)` (six docks: top/bottom × left/center/right, default bottom-center) or `.free(UnitPoint, extendsOutsideSafeArea:)` (a 0...1 fraction of the panel's available travel). Both are re-resolved against the container on every layout, so the panel always stays fully visible through window resizes
+- On release: a flick throws it to the dock it's heading toward; a drop past the safe area is kept there (clamped to the container); a drop within 64pt of a dock snaps to it; anything else stays where it was dropped
+- Geometry comes from two nested `GeometryReader`s, not the screen or window scene: the outer one stays inside the safe area and supplies `safeAreaInsets`; the inner one has `.ignoresSafeArea()` and supplies the full container size and coordinate space. Both are needed — a reader that ignores the safe area reports zero insets (verified on iOS 27.1). If the safe area is narrower than the panel, the panel is scaled down to fit (min 0.5×)
+- The container is forced left-to-right (content gets its real layout direction back) so drags, positions, and fold frames are all in physical coordinates
+
+**Foldable support (iPhone Duo, iOS 27.1+)**:
+- Apple's terms: the fold is a *division* that splits the display into *regions*
+- `ContentView.cameraAndControls` is an `ArrangementView { controlsLayer } secondary: { cameraLayer }` with `.arrangementViewStyle(.overlay.axes([.horizontal, .vertical]))`. Flat, the controls stay layered over the camera; partly folded, the system gives each layer its own region on either side of the fold
+- **Both layers must set `.overlayArrangementEdge(_:)`** — camera `.top` / `.leading`, controls `.bottom` / `.trailing` (constants on `ContentView`). Measured on the iOS 27.1 beta: with no edges set the defaults happen to be controls-bottom / camera-top, but setting an edge on only one layer puts *both* in the same region
+- Measured in tabletop posture (horizontal fold) on the Duo's 669×951pt inner display: the regions exclude the division's frame (40pt tall: a zero-height fold with 20pt margins each side); the top region has an 82pt top safe-area inset for the status bar and the bottom one 34pt for the home indicator; `.ignoresSafeArea()` stays within a layer's own region. `overlayArrangementZIndex` is 1 (controls) / 0 (camera) when layered and 0 for both when split. The vertical-fold (book) posture has not been observed yet
+- `FloatingPanel` additionally reads `proxy.reservedRegions(kind: .division)` and, if an active fold crosses its own container, confines the panel to the controls' side. Under the arrangement view the fold only ever borders the panel's region, so this is a safety net. The fold itself is a hard limit; the clearance around it is treated like safe area
+- `ReservedRegion.frame` *includes* its `margins` (per UIKit's `UIViewReservedRegion.h`); the fold proper is the frame inset by the margins. A flat device still has the fold as an inactive region — filter on `isActive`
+- The APIs are iOS-only for now (Xcode 27.1's macOS and visionOS SDKs are still 27.0 and lack them) and the deployment target is iOS 26, so each use sits behind `#if os(iOS)` plus `if #available(iOS 27.1, *)`, with the plain overlay as the fallback. Signatures and doc comments can be read from the SDK's `SwiftUICore.swiftinterface` / `.swiftdoc`
+- Simulator: `xcrun simctl io <udid> screenshot --display=1` captures the Duo's outer display and `--display=3` the inner one. There is no CLI way to open, fold, or rotate the simulated device — ask the user to set the posture
+
+**Debug settings** (Settings → Debug, `#if DEBUG` only):
+- *Debug Camera* — simulated camera named "Debug" with a static asset-catalog feed (`CameraManager.setDebugCameraActive`); not persisted across launches
+- *Camera View Ignores Safe Area* — `@AppStorage(DebugSettingsKey.cameraViewIgnoresSafeArea)`, read by `ContentView.cameraLayer`; lets the camera layer extend under the status bar / home indicator. Can also be set for one launch with the argument `-debugCameraViewIgnoresSafeArea YES`
 
 **SwiftUI previews**: `ContentView` has an injectable `init(cameraManager:)` and three named previews: "No Camera", "Connected — Live View Off", "Live View Warming Up". Uses `CameraManager.preview(state:cameraName:isLiveViewActive:)` factory (DEBUG only).
 
