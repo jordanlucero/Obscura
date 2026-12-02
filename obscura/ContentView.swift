@@ -1,11 +1,13 @@
 import SwiftUI
+import MediaAccessibility
 
 struct ContentView: View {
     @State private var cameraManager: CameraManager
+    /// View → Hide Controls (Mac and iPad): only the camera feed is shown.
+    private let areControlsHidden: Bool
     @State private var onAirPulse = false
-    #if DEBUG
-    @AppStorage(DebugSettingsKey.cameraViewIgnoresSafeArea) private var cameraViewIgnoresSafeArea = false
-    #endif
+    @State private var stillFlashOpacity = 0.0
+    @AppStorage(SettingsKey.cameraViewIgnoresSafeArea) private var cameraViewIgnoresSafeArea = false
     #if os(macOS)
     @State private var isHoveringLive = false
     #else
@@ -18,8 +20,9 @@ struct ContentView: View {
     private static let controlsVerticalEdge: VerticalEdge = .bottom
     private static let controlsHorizontalEdge: HorizontalEdge = .trailing
 
-    init(cameraManager: CameraManager = CameraManager()) {
+    init(cameraManager: CameraManager = CameraManager(), areControlsHidden: Bool = false) {
         _cameraManager = State(initialValue: cameraManager)
+        self.areControlsHidden = areControlsHidden
     }
 
     var body: some View {
@@ -31,6 +34,9 @@ struct ContentView: View {
             #endif
             .task {
                 cameraManager.startBrowsing()
+            }
+            .onChange(of: cameraManager.savedStillCount) {
+                flashForSavedStill()
             }
             .alert(
                 "Camera Error",
@@ -45,20 +51,44 @@ struct ContentView: View {
             }
     }
 
+    // MARK: - Still Frame Flash
+
+    /// A soft white flash confirming a saved still. SwiftUI has no environment value for Dim Flashing Lights, and the system only dims flashes in video playback, so it's checked here: with it on, the flash is much fainter and fades in instead of appearing at once.
+    private func flashForSavedStill() {
+        if MADimFlashingLightsEnabled() {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                stillFlashOpacity = 0.1
+            } completion: {
+                withAnimation(.easeInOut(duration: 0.4)) {
+                    stillFlashOpacity = 0
+                }
+            }
+        } else {
+            stillFlashOpacity = 0.3
+            withAnimation(.easeOut(duration: 0.35)) {
+                stillFlashOpacity = 0
+            }
+        }
+    }
+
     // MARK: - Arrangement
 
     /// The floating controls layered over the camera.
     ///
     /// Layered on a flat display + on macOS and visionOS, or given its own region on either side of the fold.
+    ///
+    /// The camera layer keeps the same place in the hierarchy whether or not the controls are hidden; only the controls come and go. Swapping in a different container would rebuild the camera layer, which used to re-attach the system camera's preview layer and stall the capture session.
     @ViewBuilder
     private var cameraAndControls: some View {
         #if os(iOS)
         if #available(iOS 27.1, *) {
             // Both layers need an explicit edge. If only one has it, the other lands in the same region instead of taking the free one.
             ArrangementView {
-                controlsLayer
-                    .overlayArrangementEdge(Self.controlsVerticalEdge)
-                    .overlayArrangementEdge(Self.controlsHorizontalEdge)
+                if showsControls {
+                    controlsLayer
+                        .overlayArrangementEdge(Self.controlsVerticalEdge)
+                        .overlayArrangementEdge(Self.controlsHorizontalEdge)
+                }
             } secondary: {
                 cameraLayer
                     .overlayArrangementEdge(Self.cameraVerticalEdge)
@@ -66,11 +96,16 @@ struct ContentView: View {
             }
             .arrangementViewStyle(.overlay.axes([.horizontal, .vertical]))
         } else {
-            cameraLayer.overlay { controlsLayer }
+            cameraLayer.overlay { if showsControls { controlsLayer } }
         }
         #else
-        cameraLayer.overlay { controlsLayer }
+        cameraLayer.overlay { if showsControls { controlsLayer } }
         #endif
+    }
+
+    /// View → Hide Controls only exists where there's a menu bar to bring them back.
+    private var showsControls: Bool {
+        !(areControlsHidden && PlatformFeatures.hasMenuBar)
     }
 
     private var cameraLayer: some View {
@@ -79,14 +114,17 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             #if !os(macOS)
-            if cameraManager.isLiveViewActive && cameraManager.liveViewImage != nil {
+            if cameraManager.isLiveViewActive && cameraManager.isShowingLiveFeed {
                 stopOverlay
             }
             #endif
+
+            // Brief flash when a still frame from a system camera is saved.
+            Color.white
+                .opacity(stillFlashOpacity)
+                .allowsHitTesting(false)
         }
-        #if DEBUG
         .ignoresSafeArea(edges: cameraViewIgnoresSafeArea ? .all : [])
-        #endif
     }
 
     /// The panel takes the same side of a fold whether the arrangement view moves it there or it has to get out of the fold's way itself (see `FloatingPanel`).
@@ -114,16 +152,30 @@ struct ContentView: View {
             .buttonStyle(.plain)
             .glassEffect()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if cameraManager.isLiveViewActive && cameraManager.liveViewImage == nil {
-            Image(systemName: "camera.fill")
-                .font(.system(size: 48))
-                .foregroundStyle(.secondary)
-                .symbolEffect(.pulse)
+        } else if cameraManager.isLiveViewActive, let session = cameraManager.activeSystemSession {
+            // The preview layer has to exist before frames arrive, so the warming-up symbol sits on top of it.
+            SystemCameraPreview(session: session)
+                .scaleEffect(x: cameraManager.isActiveFeedMirrored ? -1 : 1, y: 1)
+                .overlay {
+                    if !cameraManager.hasSystemFrame {
+                        warmingUpSymbol
+                    }
+                }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if cameraManager.isLiveViewActive && cameraManager.liveViewImage == nil {
+            warmingUpSymbol
         } else {
-            LiveViewDisplay(image: cameraManager.liveViewImage)
+            LiveViewDisplay(image: cameraManager.liveViewImage, isMirrored: cameraManager.isActiveFeedMirrored)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    private var warmingUpSymbol: some View {
+        Image(systemName: "camera.fill")
+            .font(.system(size: 48))
+            .foregroundStyle(.secondary)
+            .symbolEffect(.pulse)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: - iOS/iPadOS Stop Overlay
@@ -298,6 +350,8 @@ struct ContentView: View {
     ContentView()
 }
 
+#if DEBUG // CameraManager.preview is debug-only
 #Preview("Live View Warming Up") {
     ContentView(cameraManager: .preview(state: .connected, isLiveViewActive: true))
 }
+#endif

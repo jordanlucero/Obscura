@@ -2,8 +2,9 @@ import SwiftUI
 
 // MARK: - Placement Model
 
-/// Key positions a floating panel prefers to rest in, expressed as a fraction of its travel
-/// inside the safe area (so they resolve correctly at any container size).
+// TODO: rework...
+
+/// Key positions a floating panel prefers to rest in, expressed as a fraction of its travel inside the safe area (so they resolve correctly at any container size).
 enum FloatingPanelDock: CaseIterable {
     case topLeft, top, topRight
     case bottomLeft, bottom, bottomRight
@@ -20,9 +21,7 @@ enum FloatingPanelDock: CaseIterable {
     }
 }
 
-/// Where a floating panel rests when it isn't being dragged. Nothing here is an absolute
-/// coordinate — placements are resolved against the current container on every layout, which
-/// is what keeps the panel on screen through window resizes.
+/// Where a floating panel rests when it isn't being dragged. Nothing here is an absolute coordinate — placements are resolved against the current container on every layout, which is what keeps the panel on screen through window resizes.
 enum FloatingPanelPlacement: Equatable {
     case docked(FloatingPanelDock)
     /// A spot the user chose, stored as a 0...1 fraction of the panel's available travel.
@@ -52,12 +51,9 @@ struct FloatingPanelDivision: Equatable {
 
 // MARK: - Floating Panel
 
-/// Overlays `content` as a draggable panel that snaps to docks, can be dropped freely, and is
-/// always kept fully inside the container. Sizes come from the enclosing container's geometry
-/// and safe area insets (never the screen), so it adapts to any window size.
+/// Overlays `content` as a draggable panel that snaps to docks, can be dropped freely, and is always kept fully inside the container. Sizes come from the enclosing container's geometry and safe area insets (never the screen), so it adapts to any window size.
 ///
-/// On a foldable, the panel never sits on or crosses an active fold: if one divides the
-/// container, the panel is confined to the side named by `verticalEdge` / `horizontalEdge`.
+/// On a foldable, the panel never sits on or crosses an active fold: if one divides the container, the panel is confined to the side named by `verticalEdge` / `horizontalEdge`.
 struct FloatingPanel<Content: View>: View {
     /// Side of a horizontal fold (halves stacked top and bottom) the panel keeps to.
     var verticalEdge: VerticalEdge = .bottom
@@ -73,9 +69,7 @@ struct FloatingPanel<Content: View>: View {
     @GestureState private var isDragging = false
 
     var body: some View {
-        // Two readers: the outer one stays inside the safe area to learn its insets (a reader
-        // that ignores the safe area reports none), and the inner one spans the whole
-        // container. Everything below works in the inner reader's coordinate space.
+        // Two readers: the outer one stays inside the safe area to learn its insets (a reader that ignores the safe area reports none), and the inner one spans the whole container. Everything below works in the inner reader's coordinate space.
         GeometryReader { safeAreaProxy in
             GeometryReader { proxy in
                 let layout = FloatingPanelLayout(
@@ -94,8 +88,7 @@ struct FloatingPanel<Content: View>: View {
                     .scaleEffect(layout.scale)
                     .gesture(dragGesture(layout: layout))
                     .position(currentCenter(layout: layout))
-                    // Glide to the new spot when a fold starts or stops confining the panel
-                    // (but track plain container resizes immediately).
+                    // Glide to the new spot when a fold starts or stops confining the panel (but track plain container resizes immediately).
                     .animation(.snappy, value: layout.foldConfinement)
                     .opacity(naturalSize == .zero ? 0 : 1) // avoid a one-frame jump before measuring
                     .onChange(of: isDragging) { _, dragging in
@@ -107,13 +100,11 @@ struct FloatingPanel<Content: View>: View {
             }
             .ignoresSafeArea()
         }
-        // Drags and fold frames are physical, so the container always lays out left-to-right;
-        // `content` gets its real layout direction back above.
+        // Drags and fold frames are physical, so the container always lays out left-to-right; `content` gets its real layout direction back above.
         .environment(\.layoutDirection, .leftToRight)
     }
 
-    /// Folds currently dividing this container. `GeometryProxy.reservedRegions` is the only
-    /// way to learn where a fold is — there is no "top display"/"bottom display" API.
+    /// Folds currently dividing this container. `GeometryProxy.reservedRegions` is the only way to learn where a fold is — there is no "top display"/"bottom display" API.
     private func activeDivisions(in proxy: GeometryProxy) -> [FloatingPanelDivision] {
         #if os(iOS)
         if #available(iOS 27.1, *) {
@@ -228,14 +219,12 @@ private struct FloatingPanelLayout {
             height: max(containerSize.height - safeAreaInsets.top - safeAreaInsets.bottom, 0)
         )
 
-        // Keep to one side of every fold. The fold itself is off limits; the clearance around
-        // it is treated like safe area (docks avoid it, a deliberate drop may enter it).
+        // Keep to one side of every fold. The fold itself is off limits; the clearance around it is treated like safe area (docks avoid it, a deliberate drop may enter it).
         var foldConfinement: [Edge] = []
         for division in divisions {
             let fold = division.foldFrame
             let clearance = division.frame
-            // The side of the container to keep, the edge the fold pulls in, and where the
-            // fold's clearance ends on that side.
+            // The side of the container to keep, the edge the fold pulls in, and where the fold's clearance ends on that side.
             let kept: (side: CGRect, edge: Edge, clearanceLimit: CGFloat)
             if clearance.width >= clearance.height {
                 // Horizontal fold: halves stacked top and bottom.
@@ -284,8 +273,7 @@ private struct FloatingPanelLayout {
         return usesPreferred == firstIsPreferred
     }
 
-    /// The centers a panel can take while staying inside `rect`. Collapses to the midline on
-    /// any axis where the panel doesn't fit, which centers it there.
+    /// The centers a panel can take while staying inside `rect`. Collapses to the midline on any axis where the panel doesn't fit, which centers it there.
     private static func centerRange(in rect: CGRect, margin: CGFloat, panelSize: CGSize) -> CGRect {
         rect.insetBy(
             dx: min(margin + panelSize.width / 2, rect.width / 2),
@@ -335,8 +323,7 @@ private extension CGRect {
         CGPoint(x: min(max(point.x, minX), maxX), y: min(max(point.y, minY), maxY))
     }
 
-    /// Pulls one edge inward to `value` (never outward), leaving the others where they are.
-    /// Leading/trailing are left/right — this file works in physical coordinates.
+    /// Pulls one edge inward to `value` (never outward), leaving the others where they are. Leading/trailing are left/right — this file works in physical coordinates.
     func trimming(_ edge: Edge, to value: CGFloat) -> CGRect {
         var (x0, y0, x1, y1) = (minX, minY, maxX, maxY)
         switch edge {

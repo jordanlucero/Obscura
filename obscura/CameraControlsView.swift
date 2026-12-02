@@ -64,6 +64,7 @@ struct CameraControlsView: View {
                 }
                 .frame(minWidth: 70)
             }
+            .disabled(!manager.supportsExposureControls) // unavailable for system cameras
 
             // Shutter Button
             Button {
@@ -79,7 +80,9 @@ struct CameraControlsView: View {
                 }
             }
             .buttonStyle(.plain)
-            .disabled(manager.connectionState != .connected)
+            .disabled(!manager.canTriggerShutter)
+            // System cameras can't fire a shutter; the button grabs a still frame from the feed instead.
+            .accessibilityLabel(manager.supportsExposureControls ? "Take Picture" : "Save Still Frame")
 
             // Shutter Speed Picker
             Menu {
@@ -98,6 +101,7 @@ struct CameraControlsView: View {
                 }
                 .frame(minWidth: 70)
             }
+            .disabled(!manager.supportsExposureControls) // unavailable for system cameras
 
             // Focus Toggle
             Button {
@@ -109,9 +113,14 @@ struct CameraControlsView: View {
                     .foregroundStyle(isFocusPanelExpanded ? .primary : .secondary)
             }
             .buttonStyle(.plain)
-            .disabled(!manager.isLiveViewActive)
+            .disabled(!manager.isLiveViewActive || !manager.supportsFocus) // focus is unavailable for system cameras
             .onChange(of: manager.isLiveViewActive) { _, active in
                 if !active {
+                    isFocusPanelExpanded = false
+                }
+            }
+            .onChange(of: manager.supportsFocus) { _, supported in
+                if !supported {
                     isFocusPanelExpanded = false
                 }
             }

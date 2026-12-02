@@ -17,13 +17,13 @@ xcodebuild -project Obscura.xcodeproj -scheme Obscura -destination 'platform=iOS
 xcodebuild -project Obscura.xcodeproj -scheme Obscura -destination 'generic/platform=iOS' build
 ```
 
-No external dependencies — only Apple frameworks (ImageCaptureCore, ImageIO, SwiftUI, Foundation). No SPM packages.
+No external dependencies — only Apple frameworks (ImageCaptureCore, AVFoundation, CoreImage, Photos, ImageIO, SwiftUI, Foundation). No SPM packages.
 
 No test infrastructure exists yet.
 
 ## Architecture
 
-Canon EOS cameras communicate over USB using PTP (Picture Transfer Protocol) with Canon vendor extensions. Apple's ImageCaptureCore framework provides device discovery and raw PTP command passthrough on iPadOS/macOS.
+Canon EOS cameras communicate over USB using PTP (Picture Transfer Protocol) with Canon vendor extensions. Apple's ImageCaptureCore framework provides device discovery and raw PTP command passthrough on iPadOS/macOS. Optionally (Mac and iPad), *system cameras* — capture cards, UVC webcams, and if allowed the built-in cameras — are shown through AVFoundation.
 
 ```
 SwiftUI Views
@@ -34,16 +34,25 @@ SwiftUI Views
     ├── LiveViewDisplay ─── shows CGImage or ContentUnavailableView (platform-aware USB text)
     └── CameraControlsView ─── ISO picker, shutter button, Tv picker (no own background)
        │
-  CameraManager (@Observable — discovery, connection, state)
+  CameraCommands ─── menu bar (Mac/iPad): View → Hide Controls, Cameras menu
        │
-  CanonPTPService (PTP command encoding/decoding, Canon vendor ops)
-       │
-  ICDeviceBrowser / ICCameraDevice (Apple's ImageCaptureCore)
+  CameraManager (@Observable — discovery, active camera, connection, settings, state)
+       │                                        │
+  CanonPTPService (PTP encoding, Canon ops)   SystemCameraSession (AVCaptureSession + preview layer)
+       │                                        │
+  ICDeviceBrowser / ICCameraDevice            AVCaptureDevice.DiscoverySession
+                                              StillFrameSaver (JPEG → Photos or bookmarked folder)
 ```
 
-**CameraManager** — Central state manager. Owns the `ICDeviceBrowser`, handles device discovery (filters for Canon USB vendor ID `0x04A9`), manages connection lifecycle, and drives the UI via `@Observable`. Delegates are `nonisolated` with `Task { @MainActor in }` dispatch for Swift 6 concurrency. Has a `#if DEBUG` preview factory (`CameraManager.preview(state:cameraName:isLiveViewActive:)`) for SwiftUI previews.
+**CameraSource** — `CameraDescriptor` (one entry in the Cameras menu: `id` unique among connected cameras, `settingsKey` stable across launches for per-camera settings, `kind` `.canon` / `.system` / `.debug`), `PlatformFeatures` (`hasMenuBar` / `supportsSystemCameras`: Mac and iPad only, decided at runtime on iOS via the idiom), and `SettingsKey` (UserDefaults keys).
+
+**CameraManager** — Central state manager. Owns the `ICDeviceBrowser`, handles device discovery (filters for Canon USB vendor ID `0x04A9`), manages connection lifecycle, and drives the UI via `@Observable`. Exactly one camera is *active* at a time (`activeCameraID`); only the active Canon body gets a PTP session (opening one puts it in remote mode and blanks its screen), and switching closes the old session first. `sessionDevice` is the body we asked to open — ImageCaptureCore callbacks from any other device are stale and ignored, and async PTP setup checks `ptpService === service` before writing state. When the active camera disappears, `reconcileActiveCamera()` falls back to the first available one. User settings (`showsSystemCameras`, `excludesBuiltInCameras`, `savesStillsToFolder`, mirrored cameras, stills folder bookmark) are plain properties that write through to UserDefaults — no other persistence. Delegates are `nonisolated` with `Task { @MainActor in }` dispatch for Swift 6 concurrency. Has a `#if DEBUG` preview factory (`CameraManager.preview(state:cameraName:isLiveViewActive:)`) for SwiftUI previews.
 
 **CanonPTPService** — Builds PTP command containers (12-byte header: length + type + opcode + transaction ID, all little-endian), sends them via `requestSendPTPCommand`, and parses responses. The completion handler returns data-in payload as the *first* parameter and PTP response container as the *second* — this is counterintuitive and was discovered empirically.
+
+**SystemCameraSession** — One `AVCaptureSession` per active system camera, configured and started on its own queue. The feed is drawn by `AVCaptureVideoPreviewLayer` for low latency. **The session owns its single preview layer for its whole life** (created in the `@MainActor` init, before the session runs); `SystemCameraPreview` (NS/UIViewRepresentable) only re-parents that layer as a sublayer. Never create a preview layer per view: attaching a new preview layer to a *running* session forces a capture-graph reconfiguration in the camera server, which hung the Mac app for ~1 s and destabilized an M4 iPad Pro when toggling Hide Controls (traced in Instruments: `-[AVCaptureSession _addVideoPreviewLayer:]` / `AVCaptureConnection initWithInputPort:videoPreviewLayer:` on the main thread). A video data output sits alongside, but its connection is enabled only until the first frame (ends the warming-up state) and while a still is being grabbed, then switched off again on the session queue if nothing is waiting; the `CIContext` is created lazily on the first grab. On iPad it enables multitasking camera access and uses a `RotationCoordinator` (owned by the session; `applyPreviewRotation()` is re-run after start because the preview connection only exists then) to keep built-in cameras level. visionOS has no preview layer, so the preview is a stub there (system cameras are never enabled on visionOS).
+
+**StillFrameSaver** — Encodes grabbed frames as JPEG and saves them to the Photos library (add-only access) or to a user-chosen folder stored as a security-scoped bookmark (`.withSecurityScope` on macOS, `.minimalBookmark` on iOS), with `NSFileCoordinator` writes and `Obscura <date> at <time>.jpg` names.
 
 **CanonPTPConstants** — Single source of truth for Canon PTP operation codes, property codes, ISO/shutter speed value mappings (APEX-based hex codes), `Data` extension helpers for little-endian serialization, and the `ConnectionState` enum.
 
@@ -54,8 +63,22 @@ SwiftUI Views
 **Live view states** (in `ContentView.liveViewLayer`):
 1. **No camera** → `LiveViewDisplay` shows `ContentUnavailableView` with platform-specific USB text (Mac/iPhone/iPad/Vision Pro, via `#if os()` + `UIDevice.current.userInterfaceIdiom`)
 2. **Connected, live view off** → large `play.fill` button in `.glassEffect()`
-3. **Live view warming up** (active but no frames yet) → pulsing `camera.fill` symbol (`.symbolEffect(.pulse)`)
-4. **Live view streaming** → `LiveViewDisplay` with a `stop.fill` glass button overlaid top-right
+3. **Live view warming up** (active but no frames yet) → pulsing `camera.fill` symbol (`.symbolEffect(.pulse)`). For a system camera the symbol sits over the preview layer until `hasSystemFrame`
+4. **Live view streaming** → `LiveViewDisplay` (Canon/debug JPEG frames) or `SystemCameraPreview` (system camera), with a `stop.fill` glass button overlaid on iOS
+
+**Mirroring** — "Mirror Feed" flips the displayed feed horizontally (`.scaleEffect(x: -1)`); display only, captures and grabbed stills are saved unflipped. Remembered per camera by `CameraDescriptor.settingsKey` in a UserDefaults string array: Canon = serial number on macOS (`ICDevice.serialNumberString` is macOS-only), else model name + USB product ID; system = `AVCaptureDevice.uniqueID`. Mac/iPad toggle it in the Cameras menu; iPhone and Vision Pro have a Mirror Feed toggle in Settings instead (deliberately not shown on iPad).
+
+**Menu bar (Mac and iPad, `CameraCommands`)**:
+- *File → Fire Shutter* — calls `triggerShutter()`, same as the panel's shutter button (Canon capture, or a still frame from a system camera); disabled per `canTriggerShutter`
+- *View → Hide Controls / Show Controls* (⌥⌘T) — removes only the controls layer (an `if` inside the `ArrangementView` primary / `.overlay`) so only the camera feed shows. The camera layer must keep its place in the hierarchy — don't switch between different containers, or it gets rebuilt. App-level `@State`, intentionally **not** persisted: on iPad the panel's ••• menu is the way into Settings
+- *Cameras* — inline picker of available cameras (Canon first, then system cameras), Mirror Feed toggle for the active camera, Start/Stop Live View (⌘L, the only way to stop the feed on Mac with controls hidden)
+- iPhone has no Cameras menu and uses regular mode only; with several Canon bodies it takes the first one
+
+**System cameras (Mac and iPad, Settings → Cameras → Show System Cameras, off by default)**:
+- *Exclude Built-In Cameras* (on by default) limits discovery to `.external` devices; off adds the FaceTime camera, Continuity Camera and Desk View (Mac) or the iPad's wide/ultra-wide cameras
+- ISO, Tv and focus stay in the panel but are disabled; the shutter button grabs a still frame from the feed (saved to Photos, or to a folder when *Save to Folder* is on), with a white flash on success (peak 0.3 opacity; with Dim Flashing Lights on — read via MediaAccessibility's `MADimFlashingLightsEnabled()`, since SwiftUI has no environment value for it and the system only dims video — a 0.1 fade in and out instead)
+- The stills folder row is always shown in Settings and grayed out while *Save to Folder* is off
+- The list follows `AVCaptureDevice.wasConnected/wasDisconnectedNotification`
 
 **Floating controls panel** (`ContentView.floatingControls`):
 - Wrapped in `.glassEffect()` (liquid glass). `CameraControlsView` has no background of its own.
@@ -77,11 +100,14 @@ SwiftUI Views
 - The APIs are iOS-only for now (Xcode 27.1's macOS and visionOS SDKs are still 27.0 and lack them) and the deployment target is iOS 26, so each use sits behind `#if os(iOS)` plus `if #available(iOS 27.1, *)`, with the plain overlay as the fallback. Signatures and doc comments can be read from the SDK's `SwiftUICore.swiftinterface` / `.swiftdoc`
 - Simulator: `xcrun simctl io <udid> screenshot --display=1` captures the Duo's outer display and `--display=3` the inner one. There is no CLI way to open, fold, or rotate the simulated device — ask the user to set the posture
 
+**Camera view ignores safe area** — `@AppStorage(SettingsKey.cameraViewIgnoresSafeArea)`, read by `ContentView.cameraLayer`; lets the camera layer extend under the status bar / home indicator. People see it as *Fill Entire Display* in Settings → Feed on every platform (keep "safe area" naming in code, the friendly name in UI). Can be set for one launch with `-cameraViewIgnoresSafeArea YES`.
+
+**Settings layout** — Mac/iPad: *Cameras* section (Show System Cameras; when on: Exclude Built-In Cameras, Save Captures to Folder, Folder row; footer only while system cameras are shown), then *Feed* (Fill Entire Display). iPhone/Vision Pro: *Feed* only (Mirror Horizontally + Fill Entire Display). Mirroring is never in Settings on Mac/iPad — it's in the Cameras menu.
+
 **Debug settings** (Settings → Debug, `#if DEBUG` only):
 - *Debug Camera* — simulated camera named "Debug" with a static asset-catalog feed (`CameraManager.setDebugCameraActive`); not persisted across launches
-- *Camera View Ignores Safe Area* — `@AppStorage(DebugSettingsKey.cameraViewIgnoresSafeArea)`, read by `ContentView.cameraLayer`; lets the camera layer extend under the status bar / home indicator. Can also be set for one launch with the argument `-debugCameraViewIgnoresSafeArea YES`
 
-**SwiftUI previews**: `ContentView` has an injectable `init(cameraManager:)` and three named previews: "No Camera", "Connected — Live View Off", "Live View Warming Up". Uses `CameraManager.preview(state:cameraName:isLiveViewActive:)` factory (DEBUG only).
+**SwiftUI previews**: `ContentView` has an injectable `init(cameraManager:)` and three named previews: "No Camera", "Connected — Live View Off", "Live View Warming Up". Uses `CameraManager.preview(state:cameraName:isLiveViewActive:)` factory (DEBUG only) — previews that call it must sit inside `#if DEBUG`, or Release builds fail.
 
 ## Canon PTP Protocol Details
 
@@ -224,6 +250,7 @@ iPadOS requires two additional steps that macOS does not:
 ## Project Configuration
 
 - Swift 6 strict concurrency: `SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor`, `SWIFT_APPROACHABLE_CONCURRENCY = YES`
-- `PBXFileSystemSynchronizedRootGroup` — new `.swift` files in `tether/` are automatically picked up by Xcode
+- The project uses Xcode's `project.xcproj` format with `obscura/` as a synchronized folder — new `.swift` files in `obscura/` are picked up automatically. Build settings live in that file's `build-settings` objects
 - Deployment targets: iOS 26.0, macOS 26.0, visionOS 26.0
-- App Sandbox enabled with USB access (`ENABLE_RESOURCE_ACCESS_USB = YES`)
+- App Sandbox enabled with USB access (`ENABLE_RESOURCE_ACCESS_USB = YES`), camera (`ENABLE_RESOURCE_ACCESS_CAMERA`, for system cameras on macOS), Photos (`ENABLE_RESOURCE_ACCESS_PHOTO_LIBRARY` + `NSPhotoLibraryAddUsageDescription`) and read/write user-selected files (`ENABLE_USER_SELECTED_FILES = readwrite`, for the stills folder)
+- Settings can be overridden for one launch through the UserDefaults argument domain, e.g. `open Obscura.app --args -showsSystemCameras YES -excludesBuiltInCameras NO`

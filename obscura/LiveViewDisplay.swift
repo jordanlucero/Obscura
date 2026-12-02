@@ -2,6 +2,8 @@ import SwiftUI
 
 struct LiveViewDisplay: View {
     let image: CGImage?
+    /// Flips the feed horizontally (display only).
+    var isMirrored = false
 
     private var connectionDescription: String {
         #if os(macOS)
@@ -23,6 +25,7 @@ struct LiveViewDisplay: View {
             Image(decorative: image, scale: 1.0, orientation: .up)
                 .resizable()
                 .aspectRatio(contentMode: .fit)
+                .scaleEffect(x: isMirrored ? -1 : 1, y: 1)
         } else {
             ContentUnavailableView(
                 "Obscura Is Ready",

@@ -1,4 +1,5 @@
 @preconcurrency import ImageCaptureCore
+@preconcurrency import AVFoundation
 import ImageIO
 import Foundation
 #if DEBUG
@@ -29,21 +30,104 @@ class CameraManager: NSObject {
     /// Available shutter speed values reported by the connected camera.
     var availableShutterSpeeds: [ShutterSpeedValue] = ShutterSpeedValue.all
 
+    // MARK: - Cameras
+
+    /// Canon bodies found over USB. Only the active one has a PTP session open (opening one puts the body in remote mode and blanks its screen).
+    private(set) var canonCameras: [CameraDescriptor] = []
+    /// System cameras (capture cards, webcams), listed only while `showsSystemCameras` is on (Mac and iPad).
+    private(set) var systemCameras: [CameraDescriptor] = []
+    /// The camera whose feed is shown and that the controls drive. One at a time.
+    private(set) var activeCameraID: String?
+    /// The running AVFoundation session while a system camera is active.
+    private(set) var activeSystemSession: SystemCameraSession?
+    /// Whether the active system camera has delivered a frame since live view started.
+    private(set) var hasSystemFrame = false
+    /// Bumped each time a still frame is saved, so the UI can flash.
+    private(set) var savedStillCount = 0
+
+    /// Every camera that can be chosen in the Cameras menu, Canon bodies first.
+    var availableCameras: [CameraDescriptor] {
+        if isDebugCameraActive { return [Self.debugCameraDescriptor] }
+        return canonCameras + systemCameras
+    }
+
+    var activeCamera: CameraDescriptor? {
+        guard let activeCameraID else { return nil }
+        return availableCameras.first { $0.id == activeCameraID }
+    }
+
+    var supportsExposureControls: Bool { activeCamera?.supportsExposureControls ?? true }
+    var supportsFocus: Bool { activeCamera?.supportsFocus ?? true }
+
+    /// A frame is on screen (Canon/debug JPEG, or the system camera's preview layer has started drawing).
+    var isShowingLiveFeed: Bool { liveViewImage != nil || hasSystemFrame }
+
+    /// Canon: fire the shutter once connected. System camera: grab a still once frames are arriving.
+    var canTriggerShutter: Bool {
+        if activeSystemSession != nil { return hasSystemFrame }
+        return connectionState == .connected
+    }
+
+    // MARK: - Settings
+
+    /// Lists system cameras alongside Canon bodies. Mac and iPad only.
+    var showsSystemCameras: Bool = UserDefaults.standard.bool(forKey: SettingsKey.showsSystemCameras) {
+        didSet {
+            UserDefaults.standard.set(showsSystemCameras, forKey: SettingsKey.showsSystemCameras)
+            updateSystemCameraDiscovery()
+        }
+    }
+
+    /// Leaves out the Mac's FaceTime camera, Continuity Camera, Desk View, and the iPad's own cameras. On by default.
+    var excludesBuiltInCameras: Bool = UserDefaults.standard.object(forKey: SettingsKey.excludesBuiltInCameras) as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(excludesBuiltInCameras, forKey: SettingsKey.excludesBuiltInCameras)
+            updateSystemCameraDiscovery()
+        }
+    }
+
+    /// Stills from system cameras go to the Photos library unless this is on and a folder is chosen.
+    var savesStillsToFolder: Bool = UserDefaults.standard.bool(forKey: SettingsKey.savesStillsToFolder) {
+        didSet { UserDefaults.standard.set(savesStillsToFolder, forKey: SettingsKey.savesStillsToFolder) }
+    }
+
+    /// Display name of the chosen stills folder, if one is set and still resolves.
+    private(set) var stillsFolderName: String?
+
+    @ObservationIgnored private var stillsFolderBookmark: Data? = UserDefaults.standard.data(forKey: SettingsKey.stillsFolderBookmark) {
+        didSet { UserDefaults.standard.set(stillsFolderBookmark, forKey: SettingsKey.stillsFolderBookmark) }
+    }
+
+    /// `settingsKey`s of cameras whose feed is flipped horizontally.
+    private var mirroredCameraKeys: Set<String> = Set(UserDefaults.standard.stringArray(forKey: SettingsKey.mirroredCameras) ?? []) {
+        didSet { UserDefaults.standard.set(mirroredCameraKeys.sorted(), forKey: SettingsKey.mirroredCameras) }
+    }
+
     // MARK: - Internal
 
     @ObservationIgnored private var browser: ICDeviceBrowser?
-    @ObservationIgnored private var connectedDevice: ICCameraDevice?
+    /// Discovered Canon bodies by descriptor id.
+    @ObservationIgnored private var canonDevices: [String: ICCameraDevice] = [:]
+    /// The Canon body we've asked to open (or have open). Callbacks from any other device are stale and ignored.
+    @ObservationIgnored private var sessionDevice: ICCameraDevice?
     @ObservationIgnored private var ptpService: CanonPTPService?
     @ObservationIgnored private var liveViewTask: Task<Void, Never>?
+    @ObservationIgnored private var systemDevices: [String: AVCaptureDevice] = [:]
+    @ObservationIgnored private var systemDeviceObservers: [any NSObjectProtocol] = []
 
     private static let canonVendorID = 0x04A9
+
+    override init() {
+        super.init()
+        stillsFolderName = stillsFolderBookmark.flatMap(StillFrameSaver.resolveBookmark)?.url.lastPathComponent
+    }
 
     // MARK: - Browsing
 
     func startBrowsing() {
+        updateSystemCameraDiscovery()
         guard browser == nil, !isDebugCameraActive else { return }
         print("[Camera] Starting browser...")
-        connectionState = .disconnected
         let b = ICDeviceBrowser()
         b.delegate = self
         b.start()
@@ -51,16 +135,112 @@ class CameraManager: NSObject {
     }
 
     func stopBrowsing() {
-        stopLiveView()
+        deactivateCamera()
         browser?.stop()
         browser = nil
-        if let device = connectedDevice {
+        canonDevices = [:]
+        canonCameras = []
+        updateSystemCameraDiscovery()
+    }
+
+    // MARK: - Camera Selection
+
+    func selectCamera(_ id: String) {
+        guard id != activeCameraID, let camera = availableCameras.first(where: { $0.id == id }) else { return }
+        deactivateCamera()
+        activate(camera)
+    }
+
+    /// Keeps the active camera valid: if it went away (or nothing is active yet), falls back to the first available camera.
+    private func reconcileActiveCamera() {
+        if let activeCameraID, availableCameras.contains(where: { $0.id == activeCameraID }) { return }
+        deactivateCamera()
+        if let first = availableCameras.first {
+            activate(first)
+        }
+    }
+
+    private func activate(_ camera: CameraDescriptor) {
+        activeCameraID = camera.id
+        cameraName = camera.name
+        switch camera.kind {
+        case .canon:
+            guard let device = canonDevices[camera.id] else { return }
+            openSession(on: device)
+        case .system:
+            guard let device = systemDevices[camera.id] else { return }
+            activeSystemSession = SystemCameraSession(device: device)
+            connectionState = .connected
+            print("[Camera] System camera selected: \(camera.name)")
+        case .debug:
+            connectionState = .connected
+        }
+    }
+
+    /// Stops live view and lets go of whichever camera is active, leaving it listed.
+    private func deactivateCamera() {
+        stopLiveView()
+        if let device = sessionDevice {
+            sessionDevice = nil // before closing, so the close callback is treated as stale
             device.requestCloseSession()
         }
-        connectedDevice = nil
         ptpService = nil
+        activeSystemSession = nil
+        activeCameraID = nil
+        resetCameraState()
+    }
+
+    private func resetCameraState() {
         connectionState = .disconnected
         cameraName = ""
+        currentISO = "---"
+        currentShutterSpeed = "---"
+        availableISOs = ISOValue.all
+        availableShutterSpeeds = ShutterSpeedValue.all
+    }
+
+    // MARK: - Mirroring
+
+    func isMirrored(_ camera: CameraDescriptor) -> Bool {
+        mirroredCameraKeys.contains(camera.settingsKey)
+    }
+
+    func setMirrored(_ mirrored: Bool, for camera: CameraDescriptor) {
+        if mirrored {
+            mirroredCameraKeys.insert(camera.settingsKey)
+        } else {
+            mirroredCameraKeys.remove(camera.settingsKey)
+        }
+    }
+
+    /// Whether the active camera's feed is shown flipped horizontally. Display only: Canon captures and grabbed stills are saved unflipped.
+    var isActiveFeedMirrored: Bool {
+        get { activeCamera.map(isMirrored) ?? false }
+        set {
+            guard let activeCamera else { return }
+            setMirrored(newValue, for: activeCamera)
+        }
+    }
+
+    // MARK: - Still Frames Folder
+
+    func setStillsFolder(_ folder: URL) {
+        do {
+            stillsFolderBookmark = try StillFrameSaver.makeBookmark(for: folder)
+            stillsFolderName = folder.lastPathComponent
+        } catch {
+            errorMessage = "Couldn't use that folder: \(error.localizedDescription)"
+        }
+    }
+
+    /// The chosen folder, refreshing its bookmark if the system says it's stale.
+    private func resolveStillsFolder() -> URL? {
+        guard let bookmark = stillsFolderBookmark,
+              let resolved = StillFrameSaver.resolveBookmark(bookmark) else { return nil }
+        if resolved.isStale, let refreshed = try? StillFrameSaver.makeBookmark(for: resolved.url) {
+            stillsFolderBookmark = refreshed
+        }
+        return resolved.url
     }
 
     // MARK: - Camera Actions
@@ -72,6 +252,10 @@ class CameraManager: NSObject {
             return
         }
         #endif
+        if let session = activeSystemSession {
+            grabStill(from: session)
+            return
+        }
         guard let ptpService else { return }
         Task {
             do {
@@ -82,7 +266,31 @@ class CameraManager: NSObject {
         }
     }
 
+    private func grabStill(from session: SystemCameraSession) {
+        guard hasSystemFrame else { return }
+        let toFolder = savesStillsToFolder
+        let folder = toFolder ? resolveStillsFolder() : nil
+        Task {
+            guard let image = await session.grabFrame() else {
+                self.errorMessage = "Couldn't grab a frame from \(self.cameraName)."
+                return
+            }
+            do {
+                if toFolder {
+                    guard let folder else { throw StillFrameSaver.SaveError.noFolder }
+                    try await StillFrameSaver.save(image, toFolder: folder)
+                } else {
+                    try await StillFrameSaver.saveToPhotos(image)
+                }
+                self.savedStillCount += 1
+            } catch {
+                self.errorMessage = "Saving the still frame failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
     func setISO(_ iso: ISOValue) {
+        guard supportsExposureControls else { return }
         currentISO = iso.name           // optimistic — camera confirmation follows
         #if DEBUG
         if isDebugCameraActive {
@@ -103,6 +311,7 @@ class CameraManager: NSObject {
     }
 
     func setShutterSpeed(_ speed: ShutterSpeedValue) {
+        guard supportsExposureControls else { return }
         currentShutterSpeed = speed.name // optimistic — camera confirmation follows
         #if DEBUG
         if isDebugCameraActive {
@@ -125,6 +334,7 @@ class CameraManager: NSObject {
     // MARK: - Focus
 
     func driveLens(step: FocusStep) {
+        guard supportsFocus else { return }
         #if DEBUG
         if isDebugCameraActive {
             guard isLiveViewActive else { return }
@@ -154,6 +364,10 @@ class CameraManager: NSObject {
             return
         }
         #endif
+        if let session = activeSystemSession {
+            startSystemLiveView(session)
+            return
+        }
         guard let ptpService, !isLiveViewActive else { return }
         isLiveViewActive = true
 
@@ -182,6 +396,38 @@ class CameraManager: NSObject {
         }
     }
 
+    private func startSystemLiveView(_ session: SystemCameraSession) {
+        guard !isLiveViewActive else { return }
+        isLiveViewActive = true
+        liveViewTask = Task {
+            guard await SystemCameraDiscovery.requestAccess() else {
+                self.isLiveViewActive = false
+                self.errorMessage = "Obscura needs camera access to show \(self.cameraName). You can allow it in Settings > Privacy & Security > Camera."
+                return
+            }
+            guard !Task.isCancelled else { return }
+            do {
+                // The session drops this handler after the first frame or on stop, so the strong capture doesn't outlive live view.
+                try await session.start {
+                    Task { @MainActor in
+                        guard self.activeSystemSession === session, self.isLiveViewActive else { return }
+                        self.hasSystemFrame = true
+                    }
+                }
+                // stopLiveView may have run while the session was starting.
+                if Task.isCancelled {
+                    session.stop()
+                } else {
+                    session.applyPreviewRotation() // the preview connection exists now
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.isLiveViewActive = false
+                self.errorMessage = "Live view failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
     func stopLiveView() {
         #if DEBUG
         if isDebugCameraActive && isLiveViewActive {
@@ -192,6 +438,68 @@ class CameraManager: NSObject {
         liveViewTask?.cancel()
         liveViewTask = nil
         liveViewImage = nil
+        activeSystemSession?.stop()
+        hasSystemFrame = false
+    }
+
+    // MARK: - System Cameras
+
+    /// Watches for system cameras while the setting is on (Mac and iPad, not while the debug camera stands in).
+    private func updateSystemCameraDiscovery() {
+        let enabled = showsSystemCameras && PlatformFeatures.supportsSystemCameras && !isDebugCameraActive
+        if enabled {
+            if systemDeviceObservers.isEmpty {
+                let center = NotificationCenter.default
+                for name in [AVCaptureDevice.wasConnectedNotification, AVCaptureDevice.wasDisconnectedNotification] {
+                    systemDeviceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.refreshSystemCameras() }
+                    })
+                }
+            }
+            refreshSystemCameras()
+        } else {
+            for observer in systemDeviceObservers { NotificationCenter.default.removeObserver(observer) }
+            systemDeviceObservers = []
+            systemDevices = [:]
+            systemCameras = []
+            if !isDebugCameraActive { reconcileActiveCamera() }
+        }
+    }
+
+    private func refreshSystemCameras() {
+        let devices = SystemCameraDiscovery.devices(includingBuiltIn: !excludesBuiltInCameras)
+        var byID: [String: AVCaptureDevice] = [:]
+        var descriptors: [CameraDescriptor] = []
+        for device in devices {
+            let descriptor = SystemCameraDiscovery.descriptor(for: device)
+            guard byID[descriptor.id] == nil else { continue }
+            byID[descriptor.id] = device
+            descriptors.append(descriptor)
+        }
+        systemDevices = byID
+        systemCameras = descriptors
+        print("[Camera] System cameras: \(descriptors.map(\.name).joined(separator: ", "))")
+        reconcileActiveCamera()
+    }
+
+    // MARK: - Canon Session
+
+    private func openSession(on camera: ICCameraDevice) {
+        print("[Camera] Opening session on \(camera.name ?? "Canon camera")...")
+        connectionState = .connecting
+        sessionDevice = camera
+        camera.delegate = self
+        camera.requestOpenSession()
+    }
+
+    /// Stable key for per-camera settings. The serial number survives reconnects and different ports (macOS only); elsewhere the model name and product ID have to do.
+    private static func canonSettingsKey(for device: ICDevice) -> String {
+        #if os(macOS)
+        if let serial = device.serialNumberString, !serial.isEmpty {
+            return "canon:\(serial)"
+        }
+        #endif
+        return "canon:\(device.name ?? "Canon"):\(device.usbProductID)"
     }
 
     // MARK: - Authorization & Session Setup
@@ -226,6 +534,7 @@ class CameraManager: NSObject {
         Task {
             // Request control authorization (critical on iPadOS, no-op on macOS if already authorized)
             let authorized = await requestControlAuthorizationIfNeeded()
+            guard self.ptpService === service else { return } // switched cameras meanwhile
             if !authorized {
                 self.connectionState = .error
                 self.errorMessage = "Obscura needs permission to connect to your camera. Please make sure Obscura has Files & Folders and Camera permissions in Settings > Privacy & Security."
@@ -238,11 +547,13 @@ class CameraManager: NSObject {
 
                 // Canon EOS reports current values and available values as events
                 let events = try await service.pollEvents()
+                guard self.ptpService === service else { return }
                 applyEventResults(events)
 
                 self.connectionState = .connected
                 print("[Camera] Fully connected — ISO=\(self.currentISO) Tv=\(self.currentShutterSpeed)")
             } catch {
+                guard self.ptpService === service else { return }
                 self.connectionState = .error
                 self.errorMessage = "Setup failed: \(error.localizedDescription)"
                 print("[Camera] Setup failed: \(error)")
@@ -334,32 +645,28 @@ extension CameraManager {
 
 // MARK: - Debug Camera
 
+extension CameraManager {
+    static let debugCameraDescriptor = CameraDescriptor(id: "debug", settingsKey: "debug", name: "Debug", kind: .debug)
+}
+
 #if DEBUG
 extension CameraManager {
     /// Asset catalog image shown as the live view feed while the debug camera is active.
     static let debugPreviewFeedImageName = "DebugPreviewFeed"
 
-    /// Swaps real hardware for a simulated camera named "Debug" whose live view is a static
-    /// asset catalog image. User-set changes are printed to the console instead of sent over PTP.
+    /// Swaps real hardware for a simulated camera named "Debug" whose live view is a static asset catalog image. User-set changes are printed to the console instead of sent over PTP.
     func setDebugCameraActive(_ active: Bool) {
         guard active != isDebugCameraActive else { return }
         if active {
-            stopBrowsing()
             isDebugCameraActive = true
-            cameraName = "Debug"
+            stopBrowsing() // also stops watching system cameras while the debug camera stands in
+            activate(Self.debugCameraDescriptor)
             currentISO = "400"
             currentShutterSpeed = "1/125"
-            availableISOs = ISOValue.all
-            availableShutterSpeeds = ShutterSpeedValue.all
-            connectionState = .connected
             print("[Debug Camera] Enabled")
         } else {
-            stopLiveView()
+            deactivateCamera()
             isDebugCameraActive = false
-            connectionState = .disconnected
-            cameraName = ""
-            currentISO = "---"
-            currentShutterSpeed = "---"
             print("[Debug Camera] Disabled")
             startBrowsing()
         }
@@ -404,26 +711,40 @@ extension CameraManager: ICDeviceBrowserDelegate {
             print("[Camera] Ignoring non-Canon device: \(device.name ?? "unknown")")
             return
         }
+        guard !isDebugCameraActive, !canonDevices.values.contains(where: { $0 === camera }) else { return }
 
-        print("[Camera] Canon camera found! Opening session...")
-        connectionState = .connecting
-        cameraName = camera.name ?? "Canon Camera"
-        camera.delegate = self
-        camera.requestOpenSession()
+        // Two bodies of the same model share a settings key on iOS, so the USB location keeps their ids apart.
+        let settingsKey = Self.canonSettingsKey(for: camera)
+        var id = "\(settingsKey)@\(camera.usbLocationID)"
+        while canonDevices[id] != nil { id += "'" }
+
+        print("[Camera] Canon camera found: \(camera.name ?? "Canon Camera") [\(id)]")
+        canonDevices[id] = camera
+        canonCameras.append(CameraDescriptor(id: id, settingsKey: settingsKey, name: camera.name ?? "Canon Camera", kind: .canon))
+        reconcileActiveCamera()
     }
 
     private func handleDeviceRemoved(_ device: ICDevice) {
-        guard device === connectedDevice else { return }
-        print("[Camera] Connected device removed.")
+        guard let id = canonDevices.first(where: { $0.value === device })?.key else { return }
+        print("[Camera] Canon camera removed: \(device.name ?? "unknown")")
+        if device === sessionDevice {
+            sessionDevice = nil // it's gone; nothing to close
+        }
+        canonDevices[id] = nil
+        canonCameras.removeAll { $0.id == id }
+        reconcileActiveCamera()
+    }
+
+    /// The open session ended without us asking (e.g. the camera was switched off). Keep it listed; it can be selected again.
+    private func handleSessionClosed(_ device: ICDevice) {
+        guard device === sessionDevice else { return }
+        print("[Camera] Session closed by the camera.")
         stopLiveView()
-        connectedDevice = nil
+        sessionDevice = nil
         ptpService = nil
-        connectionState = .disconnected
-        cameraName = ""
-        currentISO = "---"
-        currentShutterSpeed = "---"
-        availableISOs = ISOValue.all
-        availableShutterSpeeds = ShutterSpeedValue.all
+        let name = cameraName
+        resetCameraState()
+        cameraName = name
     }
 }
 
@@ -433,21 +754,20 @@ extension CameraManager: ICCameraDeviceDelegate {
     nonisolated func device(_ device: ICDevice, didOpenSessionWithError error: (any Error)?) {
         print("[Camera] didOpenSession — error=\(error?.localizedDescription ?? "none")")
         Task { @MainActor in
+            guard device === self.sessionDevice else { return }
             if let error {
                 self.connectionState = .error
                 self.errorMessage = "Session failed: \(error.localizedDescription)"
                 return
             }
-            if let camera = device as? ICCameraDevice {
-                self.connectedDevice = camera
-                print("[Camera] Session opened. Waiting for device to become ready...")
-            }
+            print("[Camera] Session opened. Waiting for device to become ready...")
         }
     }
 
     nonisolated func deviceDidBecomeReady(withCompleteContentCatalog device: ICCameraDevice) {
         print("[Camera] deviceDidBecomeReady — starting PTP initialization")
         Task { @MainActor in
+            guard device === self.sessionDevice, self.ptpService == nil else { return }
             self.initializeRemoteControl(device: device)
         }
     }
@@ -455,7 +775,7 @@ extension CameraManager: ICCameraDeviceDelegate {
     nonisolated func device(_ device: ICDevice, didCloseSessionWithError error: (any Error)?) {
         print("[Camera] didCloseSession — error=\(error?.localizedDescription ?? "none")")
         Task { @MainActor in
-            self.handleDeviceRemoved(device)
+            self.handleSessionClosed(device)
         }
     }
 

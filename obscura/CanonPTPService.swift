@@ -175,15 +175,13 @@ class CanonPTPService {
 
     // MARK: - Events
 
-    /// Polls the camera for pending events. Returns current property values
-    /// and lists of available/valid values for each property.
+    /// Polls the camera for pending events. Returns current property values and lists of available/valid values for each property.
     func pollEvents() async throws -> EventPollResult {
         let data = try await sendCommand(operation: .getEvent)
         return parseEventRecords(data)
     }
 
-    /// Scans forward from `badOffset` (4-byte aligned) looking for the next plausible Canon event
-    /// record header. Tries backing up 4 bytes first, since that is the most common misalignment.
+    /// Scans forward from `badOffset` (4-byte aligned) looking for the next plausible Canon event record header. Tries backing up 4 bytes first, since that is the most common misalignment.
     private func resyncEventOffset(in data: Data, after badOffset: Int) -> Int? {
         // Start one step before the bad offset so we catch the "4-byte over-advance" case.
         let searchFrom = max(0, badOffset - 4)
@@ -239,14 +237,12 @@ class CanonPTPService {
                 if recordSize >= 16 {
                     let propCode: UInt32 = data.readLittleEndian(at: offset + 8)
 
-                    // Read a 4-byte field at offset+12 — interpret as dataType if present (recordSize ≥ 20),
-                    // otherwise treat it as the count directly (some Canon bodies omit dataType).
+                    // Read a 4-byte field at offset+12 — interpret as dataType if present (recordSize ≥ 20), otherwise treat it as the count directly (some Canon bodies omit dataType).
                     let (count, valuesBase): (UInt32, Int)
                     if recordSize >= 20 {
                         let dataType: UInt32 = data.readLittleEndian(at: offset + 12)
                         let countCandidate: UInt32 = data.readLittleEndian(at: offset + 16)
-                        // Sanity-check: if the "count" field is implausibly large relative to
-                        // recordSize, the dataType field is probably absent — retry at offset+12.
+                        // Sanity-check: if the "count" field is implausibly large relative to recordSize, the dataType field is probably absent — retry at offset+12.
                         let expectedSizeWithDataType = 20 + Int(countCandidate) * 4
                         let expectedSizeWithout    = 16 + Int(dataType) * 4
                         if Int(recordSize) == expectedSizeWithDataType {
