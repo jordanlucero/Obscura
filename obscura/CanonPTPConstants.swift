@@ -13,15 +13,6 @@ extension Data {
     }
 }
 
-// MARK: - Connection State
-
-enum ConnectionState: Sendable {
-    case disconnected
-    case connecting
-    case connected
-    case error
-}
-
 // MARK: - Errors
 
 enum CameraError: Error, LocalizedError, Sendable {
@@ -29,6 +20,7 @@ enum CameraError: Error, LocalizedError, Sendable {
     case invalidResponse
     case ptpError(UInt16)
     case timeout
+    case shutterNotFired
 
     var errorDescription: String? {
         switch self {
@@ -36,6 +28,7 @@ enum CameraError: Error, LocalizedError, Sendable {
         case .invalidResponse: "Invalid response from camera"
         case .ptpError(let code): "PTP error: 0x\(String(code, radix: 16, uppercase: true))"
         case .timeout: "Command timed out"
+        case .shutterNotFired: "The camera didn't take the picture. It may not have been able to focus."
         }
     }
 }
@@ -224,5 +217,10 @@ struct ShutterSpeedValue: Identifiable, Hashable, Sendable {
 
     static func name(for code: UInt32) -> String {
         all.first { $0.code == code }?.name ?? "---"
+    }
+
+    /// How long the exposure lasts. Every 8 in the code halves it, starting from 30 seconds at 0x10.
+    var seconds: Double {
+        30 * pow(2, -(Double(code) - 0x10) / 8)
     }
 }

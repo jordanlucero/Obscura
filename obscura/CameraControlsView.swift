@@ -70,17 +70,28 @@ struct CameraControlsView: View {
             Button {
                 manager.triggerShutter()
             } label: {
+                // From the press until the camera has the picture (or a timer from Apple Watch has run out and it has), a spinner stands in the button's place. They swap the way SF Symbols replace one another.
                 ZStack {
-                    Circle()
-                        .strokeBorder(.white, lineWidth: 3)
-                        .frame(width: 72, height: 72)
-                    Circle()
-                        .fill(.white)
-                        .frame(width: 60, height: 60)
+                    if manager.shutterActivity == .idle {
+                        ZStack {
+                            Circle()
+                                .strokeBorder(.white, lineWidth: 3)
+                            Circle()
+                                .fill(.white)
+                                .padding(6)
+                        }
+                        .transition(.symbolReplace)
+                    } else {
+                        ProgressView()
+                            .controlSize(.large)
+                            .transition(.symbolReplace)
+                    }
                 }
+                .frame(width: 72, height: 72)
+                .animation(.bouncy, value: manager.shutterActivity == .idle)
             }
             .buttonStyle(.plain)
-            .disabled(!manager.canTriggerShutter)
+            .disabled(!manager.canTriggerShutter) // a press while the spinner shows is ignored by `triggerShutter`, without dimming it
             // System cameras can't fire a shutter; the button grabs a still frame from the feed instead.
             .accessibilityLabel(manager.supportsExposureControls ? "Take Picture" : "Save Still Frame")
 

@@ -32,6 +32,12 @@ struct ContentView: View {
                 if !active { showingStopOverlay = false }
             }
             #endif
+            #if os(iOS)
+            // Live view keeps the display awake. The camera is often on a tripod with nobody touching the device, and once it locks the feed stops, here and on Apple Watch.
+            .onChange(of: cameraManager.isLiveViewActive, initial: true) { _, active in
+                UIApplication.shared.isIdleTimerDisabled = active
+            }
+            #endif
             .task {
                 cameraManager.startBrowsing()
             }

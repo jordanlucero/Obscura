@@ -22,6 +22,12 @@ struct EventPollResult: Sendable {
     var currentValues: [UInt32: UInt32] = [:]
     /// Property code → list of valid/available values
     var availableValues: [UInt32: [UInt32]] = [:]
+    /// How many new pictures the camera reported: written to its card, or waiting to be transferred.
+    var picturesAdded = 0
+    /// Whether the camera said it had started taking a picture.
+    var becameBusy = false
+    /// The last thing the camera said about being busy (taking a picture) or done, if it said either.
+    var isBusy: Bool?
 }
 
 // MARK: - Canon Event Types
@@ -29,6 +35,12 @@ struct EventPollResult: Sendable {
 private enum CanonEventType {
     static let propValueChanged: UInt32  = 0xC189
     static let availListChanged: UInt32  = 0xC18A
+    /// 1 while the camera is taking a picture, 0 when it's done.
+    static let cameraStatusChanged: UInt32 = 0xC18B
+    /// A picture was written to the card. Which of the three a body sends depends on its age (an EOS RP sends 0xC1A7).
+    static let objectAdded: Set<UInt32> = [0xC181, 0xC1A7, 0xC1B6]
+    /// A picture is waiting to be transferred, when the camera is set to save to the computer instead of a card.
+    static let requestObjectTransfer: Set<UInt32> = [0xC186, 0xC1A9, 0xC1B8]
 }
 
 // MARK: - PTP Service
@@ -142,10 +154,23 @@ class CanonPTPService {
 
     // MARK: - Shutter
 
-    func triggerShutter() async throws {
-        _ = try await sendCommand(operation: .remoteReleaseOn, parameters: [0x03])
-        try await Task.sleep(for: .milliseconds(200))
-        _ = try await sendCommand(operation: .remoteReleaseOff, parameters: [0x03])
+    // The shutter button is pressed in two steps, like the real one, so focusing can be done ahead of the moment the picture is wanted.
+
+    /// Half press: the camera focuses, and answers once it has. Measured on an EOS RP: 15 ms with live view running, 0.2 to 0.6 s without.
+    func pressShutterHalfway() async throws {
+        _ = try await sendCommand(operation: .remoteReleaseOn, parameters: [0x01, 0x00])
+    }
+
+    /// Full press: the camera fires (an EOS RP answers within about 0.1 s), then the full press is let go. The half press stays held until `releaseShutter()`.
+    func pressShutterFully() async throws {
+        _ = try await sendCommand(operation: .remoteReleaseOn, parameters: [0x02, 0x00])
+        try await Task.sleep(for: .milliseconds(200)) // letting go too soon can cut the capture short on some bodies
+        _ = try await sendCommand(operation: .remoteReleaseOff, parameters: [0x02])
+    }
+
+    /// Lets go of the half press.
+    func releaseShutter() async throws {
+        _ = try await sendCommand(operation: .remoteReleaseOff, parameters: [0x01])
     }
 
     // MARK: - Focus
@@ -272,6 +297,17 @@ class CanonPTPService {
                     print("[PTP] 0xC18A prop=0x\(String(propCode, radix: 16)) count=\(count) values=[\(values.prefix(8).map { "0x\(String($0, radix: 16))" }.joined(separator: ","))\(values.count > 8 ? ",…" : "")]")
                     result.availableValues[propCode] = values
                 }
+
+            case CanonEventType.cameraStatusChanged:
+                // [size=12][type=0xC18B][status]
+                if recordSize >= 12 {
+                    let status: UInt32 = data.readLittleEndian(at: offset + 8)
+                    result.isBusy = status != 0
+                    result.becameBusy = result.becameBusy || status != 0
+                }
+
+            case _ where CanonEventType.objectAdded.contains(eventType) || CanonEventType.requestObjectTransfer.contains(eventType):
+                result.picturesAdded += 1
 
             default:
                 print("[PTP] Unknown event 0x\(String(eventType, radix: 16)) size=\(recordSize) at offset \(offset)")

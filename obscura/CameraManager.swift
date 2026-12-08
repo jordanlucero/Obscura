@@ -22,8 +22,10 @@ class CameraManager: NSObject {
     var liveViewImage: CGImage?
     var isLiveViewActive: Bool = false
     var errorMessage: String?
-    /// True while the simulated "Debug" camera is standing in for real hardware (DEBUG builds only).
-    var isDebugCameraActive: Bool = false
+    /// The simulated feed standing in for real hardware, if any (DEBUG builds only).
+    private(set) var debugFeed: DebugFeed?
+    /// True while the simulated "Debug" camera is standing in for real hardware.
+    var isDebugCameraActive: Bool { debugFeed != nil }
 
     /// Available ISO values reported by the connected camera.
     var availableISOs: [ISOValue] = ISOValue.all
@@ -44,6 +46,12 @@ class CameraManager: NSObject {
     private(set) var hasSystemFrame = false
     /// Bumped each time a still frame is saved, so the UI can flash.
     private(set) var savedStillCount = 0
+
+    /// What the shutter is doing: holding for a timer, firing, or nothing.
+    private(set) var shutterActivity = ShutterActivity.idle
+    /// How many pictures have been taken, and how many attempts failed, since launch. Counted so that each one can be noticed as it happens.
+    private(set) var picturesTaken = 0
+    private(set) var picturesFailed = 0
 
     /// Every camera that can be chosen in the Cameras menu, Canon bodies first.
     var availableCameras: [CameraDescriptor] {
@@ -112,14 +120,27 @@ class CameraManager: NSObject {
     @ObservationIgnored private var sessionDevice: ICCameraDevice?
     @ObservationIgnored private var ptpService: CanonPTPService?
     @ObservationIgnored private var liveViewTask: Task<Void, Never>?
+    @ObservationIgnored private var shutterTask: Task<Void, Never>?
+    /// What the Canon body has reported through its events: pictures written, exposures started, and whether it's in the middle of one. Kept here because whoever polls the events next collects them, not necessarily the shot that's waiting.
+    @ObservationIgnored private var canonPicturesAdded = 0
+    @ObservationIgnored private var canonExposuresStarted = 0
+    @ObservationIgnored private var isCanonBusy = false
     @ObservationIgnored private var systemDevices: [String: AVCaptureDevice] = [:]
     @ObservationIgnored private var systemDeviceObservers: [any NSObjectProtocol] = []
 
     private static let canonVendorID = 0x04A9
+    /// Live view is polled about 15 times a second.
+    private static let liveViewFrameInterval = Duration.milliseconds(67)
 
     override init() {
         super.init()
         stillsFolderName = stillsFolderBookmark.flatMap(StillFrameSaver.resolveBookmark)?.url.lastPathComponent
+        #if DEBUG
+        // `-debugFeed still` or `-debugFeed frameRateTest` launches straight into the simulated camera.
+        if let feed = UserDefaults.standard.string(forKey: "debugFeed").flatMap(DebugFeed.init) {
+            setDebugFeed(feed)
+        }
+        #endif
     }
 
     // MARK: - Browsing
@@ -179,6 +200,7 @@ class CameraManager: NSObject {
 
     /// Stops live view and lets go of whichever camera is active, leaving it listed.
     private func deactivateCamera() {
+        callOffShutter()
         stopLiveView()
         if let device = sessionDevice {
             sessionDevice = nil // before closing, so the close callback is treated as stale
@@ -243,51 +265,119 @@ class CameraManager: NSObject {
         return resolved.url
     }
 
-    // MARK: - Camera Actions
+    // MARK: - Shutter
 
-    func triggerShutter() {
+    /// Takes a picture now, or at `fireDate`. With a `focusLead` the camera starts focusing that long before, so it's ready to fire when the time comes.
+    ///
+    /// How it's going shows in `shutterActivity`, and how it ended in `picturesTaken` or `picturesFailed`.
+    func triggerShutter(at fireDate: Date = .now, focusLead: TimeInterval = 0) {
+        guard canTriggerShutter, shutterActivity == .idle else { return }
+        shutterActivity = fireDate > .now ? .waiting(until: fireDate) : .firing
+        shutterTask = Task {
+            do {
+                let focusDate = fireDate.addingTimeInterval(-focusLead)
+                try await Task.sleep(for: .seconds(max(0, focusDate.timeIntervalSinceNow)))
+                try await takePicture(at: fireDate)
+                picturesTaken += 1
+            } catch {
+                // A picture that was called off has nothing to report, and `callOffShutter()` has already set the activity.
+                guard !Task.isCancelled else { return }
+                picturesFailed += 1
+                errorMessage = activeSystemSession == nil
+                    ? "Shutter failed: \(error.localizedDescription)"
+                    : "Saving the still frame failed: \(error.localizedDescription)"
+            }
+            shutterActivity = .idle
+        }
+    }
+
+    /// Calls off a picture that's still waiting for its timer.
+    func cancelShutter() {
+        guard case .waiting = shutterActivity else { return }
+        callOffShutter()
+    }
+
+    /// Stops the picture under way, if there is one. The activity is idle from this moment, not from whenever the task gets round to stopping, so the next thing to ask sees it.
+    private func callOffShutter() {
+        shutterTask?.cancel()
+        shutterActivity = .idle
+    }
+
+    /// Focuses, fires at `fireDate`, and returns once the camera has the picture.
+    private func takePicture(at fireDate: Date) async throws {
         #if DEBUG
         if isDebugCameraActive {
+            print("[Debug Camera] Focusing")
+            try await holdShutter(until: fireDate)
             print("[Debug Camera] Shutter triggered")
+            try await Task.sleep(for: .seconds(1)) // about what a real body takes to write the picture
             return
         }
         #endif
         if let session = activeSystemSession {
-            grabStill(from: session)
+            try await holdShutter(until: fireDate)
+            try await saveStill(from: session)
             return
         }
-        guard let ptpService else { return }
-        Task {
-            do {
-                try await ptpService.triggerShutter()
-            } catch {
-                self.errorMessage = "Shutter failed: \(error.localizedDescription)"
-            }
+        guard let ptpService else { throw CameraError.notConnected }
+
+        // Half press, so the camera has focused by the time it's asked to fire. It answers when it has.
+        try await ptpService.pressShutterHalfway()
+        let picturesBefore: Int, exposuresBefore: Int
+        do {
+            try await holdShutter(until: fireDate)
+            // Anything the camera still has to say about earlier pictures is collected first, so it isn't taken for this one.
+            applyEventResults(try await ptpService.pollEvents())
+            (picturesBefore, exposuresBefore) = (canonPicturesAdded, canonExposuresStarted)
+            try await ptpService.pressShutterFully()
+        } catch {
+            try? await ptpService.releaseShutter()
+            throw error
+        }
+        try await ptpService.releaseShutter()
+        try await waitForPicture(from: ptpService, picturesBefore: picturesBefore, exposuresBefore: exposuresBefore)
+    }
+
+    /// Waits out what's left of a timer. From here on the shutter is firing, not waiting.
+    private func holdShutter(until fireDate: Date) async throws {
+        try await Task.sleep(for: .seconds(max(0, fireDate.timeIntervalSinceNow)))
+        try Task.checkCancellation() // called off in the instant the timer ran out
+        shutterActivity = .firing
+    }
+
+    /// Follows a Canon body's events to the end of a shot.
+    ///
+    /// An EOS RP says it's busy as the exposure starts, reports the new picture once it's written (about a second later), then says it's done. That last word is the end, card or no card. A body that doesn't talk about being busy is done when it reports the picture. One that does neither didn't fire, most likely because it couldn't focus.
+    private func waitForPicture(from ptpService: CanonPTPService, picturesBefore: Int, exposuresBefore: Int) async throws {
+        let exposure = ShutterSpeedValue.all.first { $0.name == currentShutterSpeed }?.seconds ?? 30
+        let start = ContinuousClock.now
+        while true {
+            applyEventResults(try await ptpService.pollEvents())
+            let hasStarted = canonExposuresStarted > exposuresBefore
+            if hasStarted ? !isCanonBusy : canonPicturesAdded > picturesBefore { return }
+
+            let waited = ContinuousClock.now - start
+            if !hasStarted && waited > .seconds(exposure + 5) { throw CameraError.shutterNotFired }
+            if waited > .seconds(exposure * 2 + 60) { throw CameraError.timeout } // twice the exposure, for long exposure noise reduction
+            try await Task.sleep(for: .milliseconds(100))
         }
     }
 
-    private func grabStill(from session: SystemCameraSession) {
-        guard hasSystemFrame else { return }
+    /// Grabs a frame from a system camera's feed and saves it to Photos or the chosen folder.
+    private func saveStill(from session: SystemCameraSession) async throws {
         let toFolder = savesStillsToFolder
         let folder = toFolder ? resolveStillsFolder() : nil
-        Task {
-            guard let image = await session.grabFrame() else {
-                self.errorMessage = "Couldn't grab a frame from \(self.cameraName)."
-                return
-            }
-            do {
-                if toFolder {
-                    guard let folder else { throw StillFrameSaver.SaveError.noFolder }
-                    try await StillFrameSaver.save(image, toFolder: folder)
-                } else {
-                    try await StillFrameSaver.saveToPhotos(image)
-                }
-                self.savedStillCount += 1
-            } catch {
-                self.errorMessage = "Saving the still frame failed: \(error.localizedDescription)"
-            }
+        guard let image = await session.grabFrame() else { throw StillFrameSaver.SaveError.noFrame }
+        if toFolder {
+            guard let folder else { throw StillFrameSaver.SaveError.noFolder }
+            try await StillFrameSaver.save(image, toFolder: folder)
+        } else {
+            try await StillFrameSaver.saveToPhotos(image)
         }
+        savedStillCount += 1
     }
+
+    // MARK: - Exposure
 
     func setISO(_ iso: ISOValue) {
         guard supportsExposureControls else { return }
@@ -356,11 +446,16 @@ class CameraManager: NSObject {
 
     func startLiveView() {
         #if DEBUG
-        if isDebugCameraActive {
+        if let debugFeed {
             guard !isLiveViewActive else { return }
             print("[Debug Camera] Live view started")
             isLiveViewActive = true
-            liveViewImage = Self.debugPreviewFeedImage()
+            switch debugFeed {
+            case .still:
+                liveViewImage = Self.debugPreviewFeedImage()
+            case .frameRateTest:
+                liveViewTask = Task { await runFrameRateTest() }
+            }
             return
         }
         #endif
@@ -389,7 +484,7 @@ class CameraManager: NSObject {
                 } catch {
                     // Frame fetch can fail transiently; continue polling
                 }
-                try? await Task.sleep(for: .milliseconds(67)) // ~15fps
+                try? await Task.sleep(for: Self.liveViewFrameInterval)
             }
 
             try? await ptpService.disableLiveView()
@@ -564,6 +659,14 @@ class CameraManager: NSObject {
     // MARK: - Event Handling
 
     private func applyEventResults(_ events: EventPollResult) {
+        canonPicturesAdded += events.picturesAdded
+        if events.becameBusy {
+            canonExposuresStarted += 1
+        }
+        if let isBusy = events.isBusy {
+            isCanonBusy = isBusy
+        }
+
         // Update current values
         if let iso = events.currentValues[CanonProperty.iso.rawValue] {
             currentISO = ISOValue.name(for: iso)
@@ -645,6 +748,14 @@ extension CameraManager {
 
 // MARK: - Debug Camera
 
+/// What the simulated camera from Settings → Debug shows as its live view.
+enum DebugFeed: String, Sendable {
+    /// One still image from the asset catalog.
+    case still
+    /// That image redrawn at the live view frame rate with a frame counter, a clock, and a moving bar, for judging how the feed reaches Apple Watch.
+    case frameRateTest
+}
+
 extension CameraManager {
     static let debugCameraDescriptor = CameraDescriptor(id: "debug", settingsKey: "debug", name: "Debug", kind: .debug)
 }
@@ -654,21 +765,34 @@ extension CameraManager {
     /// Asset catalog image shown as the live view feed while the debug camera is active.
     static let debugPreviewFeedImageName = "DebugPreviewFeed"
 
-    /// Swaps real hardware for a simulated camera named "Debug" whose live view is a static asset catalog image. User-set changes are printed to the console instead of sent over PTP.
-    func setDebugCameraActive(_ active: Bool) {
-        guard active != isDebugCameraActive else { return }
-        if active {
-            isDebugCameraActive = true
+    /// Swaps real hardware for a simulated camera named "Debug" showing `feed`, or back again with `nil`. User-set changes are printed to the console instead of sent over PTP.
+    func setDebugFeed(_ feed: DebugFeed?) {
+        guard feed != debugFeed else { return }
+        if isDebugCameraActive {
+            deactivateCamera()
+            debugFeed = nil
+            print("[Debug Camera] Disabled")
+        }
+        if let feed {
+            debugFeed = feed
             stopBrowsing() // also stops watching system cameras while the debug camera stands in
             activate(Self.debugCameraDescriptor)
             currentISO = "400"
             currentShutterSpeed = "1/125"
-            print("[Debug Camera] Enabled")
+            print("[Debug Camera] Enabled (\(feed.rawValue))")
         } else {
-            deactivateCamera()
-            isDebugCameraActive = false
-            print("[Debug Camera] Disabled")
             startBrowsing()
+        }
+    }
+
+    /// Draws a new frame rate test frame at the pace real live view is polled, until live view stops.
+    private func runFrameRateTest() async {
+        let start = ContinuousClock.now
+        var number = 0
+        while !Task.isCancelled {
+            liveViewImage = FrameRateTestFrame(number: number, elapsed: .now - start).image
+            number += 1
+            try? await Task.sleep(until: start + Self.liveViewFrameInterval * number)
         }
     }
 

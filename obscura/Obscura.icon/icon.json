@@ -29,13 +29,27 @@
               "value" : 0.75
             }
           ],
-          "position" : {
-            "scale" : 0.35,
-            "translation-in-points" : [
-              0,
-              0
-            ]
-          }
+          "position-specializations" : [
+            {
+              "value" : {
+                "scale" : 0.35,
+                "translation-in-points" : [
+                  0,
+                  0
+                ]
+              }
+            },
+            {
+              "idiom" : "watchOS",
+              "value" : {
+                "scale" : 0.37,
+                "translation-in-points" : [
+                  14,
+                  0
+                ]
+              }
+            }
+          ]
         }
       ],
       "shadow" : {

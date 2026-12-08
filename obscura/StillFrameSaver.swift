@@ -9,12 +9,14 @@ enum StillFrameSaver {
         case photosAccessDenied
         case encodingFailed
         case noFolder
+        case noFrame
 
         var errorDescription: String? {
             switch self {
             case .photosAccessDenied: "Obscura doesn't have permission to add photos to your library. You can allow it in Settings > Privacy & Security > Photos."
             case .encodingFailed: "The frame couldn't be encoded."
             case .noFolder: "The folder for still frames is no longer available. Choose a folder in Obscura's settings."
+            case .noFrame: "The camera didn't deliver a frame."
             }
         }
     }

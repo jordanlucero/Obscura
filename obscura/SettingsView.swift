@@ -8,6 +8,9 @@ struct SettingsView: View {
     #if !os(macOS)
     @Environment(\.dismiss) private var dismiss
     #endif
+    #if os(iOS)
+    @Environment(WatchLink.self) private var watchLink: WatchLink?
+    #endif
 
     var body: some View {
         #if os(macOS)
@@ -40,13 +43,23 @@ struct SettingsView: View {
                 camerasSection
             }
             feedSection
-            #if DEBUG
-            Section("Debug") {
-                Toggle("Debug Camera", isOn: Binding(
-                    get: { manager.isDebugCameraActive },
-                    set: { manager.setDebugCameraActive($0) }
-                ))
+            #if os(iOS)
+            if let watchLink, watchLink.isWatchPaired {
+                watchSection(watchLink)
             }
+            #endif
+            #if DEBUG
+            Section {
+                Toggle("Debug Camera", isOn: isDebugFeed(.still))
+                Toggle("Frame Rate Test (Apple Watch)", isOn: isDebugFeed(.frameRateTest))
+            } header: {
+                Text("Debug")
+            }
+            #if os(iOS)
+            if let watchLink {
+                watchFeedDebugSection(watchLink)
+            }
+            #endif
             #endif
         }
         .fileImporter(
@@ -82,6 +95,72 @@ struct SettingsView: View {
             Toggle("Fill Entire Display", isOn: $cameraViewIgnoresSafeArea)
         }
     }
+
+    // MARK: - Apple Watch (iPhone with a paired Watch)
+
+    #if os(iOS)
+    private func watchSection(_ watchLink: WatchLink) -> some View {
+        Section {
+            Picker("Shutter", selection: Bindable(watchLink).shutterMode) {
+                ForEach(WatchShutterMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            // How long before the timer ends the camera starts focusing, so that it's ready to fire the moment it does.
+            if watchLink.shutterMode == .timer {
+                Stepper(value: Bindable(watchLink).timerFocusLead, in: 0...Double(WatchShutterMode.timer.countdown), step: 0.25) {
+                    LabeledContent("Start Focusing Early") {
+                        Text(watchLink.timerFocusLead > 0 ? "\(watchLink.timerFocusLead, format: .number.precision(.fractionLength(0...2))) s" : "Off")
+                    }
+                }
+            }
+        } header: {
+            Text("Apple Watch")
+        } footer: {
+            if watchLink.shutterMode == .timer {
+                Text("The camera can start focusing before the countdown ends, so the picture is taken right as it does.")
+            }
+        }
+    }
+    #endif
+
+    // MARK: - Debug
+
+    #if DEBUG && os(iOS)
+    /// What the Watch's feed is sent at. A release build has no say in these: it uses `WatchLink`'s defaults.
+    private func watchFeedDebugSection(_ watchLink: WatchLink) -> some View {
+        Section {
+            VStack(alignment: .leading) {
+                LabeledContent("Frame Rate", value: "\(Int(watchLink.feedFrameRate)) fps")
+                Slider(value: Bindable(watchLink).feedFrameRate, in: 1...15, step: 1)
+            }
+            VStack(alignment: .leading) {
+                LabeledContent("Image Quality", value: watchLink.feedQuality.formatted(.percent.precision(.fractionLength(0))))
+                Slider(value: Bindable(watchLink).feedQuality, in: 0...1, step: 0.05)
+            }
+            Toggle("Stay Within Sending Allowance", isOn: Bindable(watchLink).staysWithinAllowance)
+            Button("Use Release Settings") {
+                watchLink.feedFrameRate = WatchLink.defaultFeedFrameRate
+                watchLink.feedQuality = WatchLink.defaultFeedQuality
+                watchLink.staysWithinAllowance = true
+            }
+        } header: {
+            Text("Debug: Apple Watch Feed")
+        } footer: {
+            Text("iOS lets about 10 MB go to Apple Watch every ten minutes, and then nothing until they're up. With the allowance on, the feed slows down before that can happen. With it off, the feed runs as set here until the system stops it.")
+        }
+    }
+    #endif
+
+    #if DEBUG
+    /// Both toggles are the one simulated camera with a different feed, so turning one on turns the other off.
+    private func isDebugFeed(_ feed: DebugFeed) -> Binding<Bool> {
+        Binding(
+            get: { manager.debugFeed == feed },
+            set: { manager.setDebugFeed($0 ? feed : nil) }
+        )
+    }
+    #endif
 
     // MARK: - Cameras (Mac & iPad)
 

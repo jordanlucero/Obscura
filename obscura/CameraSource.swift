@@ -51,4 +51,11 @@ enum SettingsKey {
     static let mirroredCameras = "mirroredCameras"
     /// Lets the camera layer ignore the safe area (status bar, home indicator). Shown to people as "Fill Entire Display".
     static let cameraViewIgnoresSafeArea = "cameraViewIgnoresSafeArea"
+    /// Raw value of the `WatchShutterMode` the shutter button on Apple Watch uses (iPhone only).
+    static let watchShutterMode = "watchShutterMode"
+    /// Seconds before the Watch's timer ends at which the camera starts focusing (iPhone only).
+    static let watchTimerFocusLead = "watchTimerFocusLead"
+    /// The Watch feed's frame rate and image quality as set with the sliders in a debug build (iPhone only). A release build ignores them.
+    static let watchFeedFrameRate = "watchFeedFrameRate"
+    static let watchFeedQuality = "watchFeedQuality"
 }
